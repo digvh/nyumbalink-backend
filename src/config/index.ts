@@ -1,0 +1,88 @@
+import dotenv from 'dotenv';
+import path from 'path';
+
+dotenv.config({ path: path.resolve(process.cwd(), '.env') });
+
+const required = (key: string, fallback?: string): string => {
+  const value = process.env[key] ?? fallback;
+  if (value === undefined || value === '') {
+    throw new Error(`Missing required environment variable: ${key}`);
+  }
+  return value;
+};
+
+const optional = (key: string): string | undefined => {
+  const v = process.env[key];
+  return v && v.trim().length > 0 ? v.trim() : undefined;
+};
+
+const port = parseInt(process.env.PORT ?? '5000', 10);
+
+export const config = {
+  env: process.env.NODE_ENV ?? 'development',
+  port,
+  frontendUrl: process.env.FRONTEND_URL ?? 'http://localhost:3000',
+  backendUrl: process.env.BACKEND_URL ?? `http://localhost:${port}`,
+
+  databaseUrl: required('DATABASE_URL'),
+
+  jwt: {
+    secret: required('JWT_SECRET', 'dev-jwt-secret-change-me'),
+    expiresIn: process.env.JWT_EXPIRES_IN ?? '7d',
+    refreshSecret: required('JWT_REFRESH_SECRET', 'dev-refresh-secret-change-me'),
+    refreshExpiresIn: process.env.JWT_REFRESH_EXPIRES_IN ?? '30d',
+  },
+
+  upload: {
+    maxMb: parseInt(process.env.UPLOAD_MAX_MB ?? '5', 10),
+    maxFiles: parseInt(process.env.UPLOAD_MAX_FILES ?? '10', 10),
+    localDir: path.resolve(process.cwd(), 'uploads', 'listings'),
+    publicPath: '/uploads/listings',
+  },
+
+  cloudinary: {
+    cloudName: optional('CLOUDINARY_CLOUD_NAME'),
+    apiKey: optional('CLOUDINARY_API_KEY'),
+    apiSecret: optional('CLOUDINARY_API_SECRET'),
+  },
+
+  mpesa: {
+    consumerKey: optional('MPESA_CONSUMER_KEY'),
+    consumerSecret: optional('MPESA_CONSUMER_SECRET'),
+    shortcode: optional('MPESA_SHORTCODE'),
+    passkey: optional('MPESA_PASSKEY'),
+    env: process.env.MPESA_ENV ?? 'sandbox',
+    callbackUrl: optional('MPESA_CALLBACK_URL'),
+  },
+
+  africastalking: {
+    username: optional('AT_USERNAME'),
+    apiKey: optional('AT_API_KEY'),
+    senderId: optional('AT_SENDER_ID'),
+  },
+} as const;
+
+/**
+ * Which paid third-party services are configured?
+ */
+export const serviceStatus = {
+  cloudinary: Boolean(
+    config.cloudinary.cloudName &&
+      config.cloudinary.apiKey &&
+      config.cloudinary.apiSecret
+  ),
+  mpesa: Boolean(
+    config.mpesa.consumerKey &&
+      config.mpesa.consumerSecret &&
+      config.mpesa.shortcode &&
+      config.mpesa.passkey
+  ),
+  sms: Boolean(config.africastalking.username && config.africastalking.apiKey),
+} as const;
+
+export const isProduction = config.env === 'production';
+export const isDevelopment = config.env === 'development';
+
+export const storageMode: 'cloudinary' | 'local' = serviceStatus.cloudinary
+  ? 'cloudinary'
+  : 'local';

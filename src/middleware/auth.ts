@@ -1,0 +1,50 @@
+import { Request, Response, NextFunction } from 'express';
+import { Role } from '@prisma/client';
+import { verifyAccessToken } from '../utils/jwt';
+import { AppError } from './errorHandler';
+import { prisma } from '../config/database';
+
+export const requireAuth = async (
+  req: Request,
+  _res: Response,
+  next: NextFunction
+): Promise<void> => {
+  try {
+    const header = req.headers.authorization;
+    if (!header || !header.startsWith('Bearer ')) {
+      throw new AppError('Authentication required', 401);
+    }
+
+    const token = header.slice('Bearer '.length).trim();
+    const payload = verifyAccessToken(token);
+
+    const user = await prisma.user.findUnique({
+      where: { id: payload.userId },
+      select: { id: true, phone: true, role: true, isActive: true },
+    });
+
+    if (!user || !user.isActive) {
+      throw new AppError('User not found or inactive', 401);
+    }
+
+    req.user = { id: user.id, role: user.role, phone: user.phone };
+    next();
+  } catch (error) {
+    if (error instanceof AppError) return next(error);
+    next(new AppError('Invalid or expired token', 401));
+  }
+};
+
+/**
+ * Role gate — use after requireAuth.
+ * Example: router.post('/admin/x', requireAuth, requireRole('ADMIN'), handler)
+ */
+export const requireRole =
+  (...allowed: Role[]) =>
+  (req: Request, _res: Response, next: NextFunction): void => {
+    if (!req.user) return next(new AppError('Authentication required', 401));
+    if (!allowed.includes(req.user.role)) {
+      return next(new AppError('Insufficient permissions', 403));
+    }
+    next();
+  };

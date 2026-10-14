@@ -1,0 +1,352 @@
+import { Request, Response } from 'express';
+import { Prisma, ListingCategory, Currency } from '@prisma/client';
+import { prisma } from '../config/database';
+import { AppError } from '../middleware/errorHandler';
+import { searchQuerySchema, nearbyQuerySchema } from '../validators/searchValidators';
+
+// ------------------------------------------------------------------
+// Haversine SQL helper
+// 6371 = Earth radius in km
+// LEAST/GREATEST clamp protects acos() from floating-point drift
+// ------------------------------------------------------------------
+const haversineSql = (
+  lat: number,
+  lng: number
+): Prisma.Sql => Prisma.sql`
+  6371 * acos(
+    LEAST(1.0, GREATEST(-1.0,
+      cos(radians(${lat})) * cos(radians(latitude)) *
+      cos(radians(longitude) - radians(${lng})) +
+      sin(radians(${lat})) * sin(radians(latitude))
+    ))
+  )
+`;
+
+// ------------------------------------------------------------------
+// GET /api/search
+// ------------------------------------------------------------------
+export const searchListings = async (req: Request, res: Response): Promise<void> => {
+  const parsed = searchQuerySchema.safeParse({ query: req.query });
+  if (!parsed.success) {
+    throw new AppError(parsed.error.errors[0]?.message ?? 'Invalid query', 400);
+  }
+
+  const {
+    q,
+    category,
+    region,
+    city,
+    minPrice,
+    maxPrice,
+    currency,
+    bedrooms,
+    bathrooms,
+    maxGuests,
+    lat,
+    lng,
+    sortBy = 'newest',
+    page = 1,
+    limit = 12,
+    isVerified,
+  } = parsed.data.query;
+
+  const skip = (page - 1) * limit;
+
+  // Build the WHERE clause
+  const where: Prisma.ListingWhereInput = { isActive: true };
+
+  if (category) where.category = category;
+  if (region) where.region = { equals: region, mode: 'insensitive' };
+  if (city) where.city = { equals: city, mode: 'insensitive' };
+  if (currency) where.currency = currency;
+  if (isVerified) where.isVerified = true;
+
+  if (minPrice !== undefined || maxPrice !== undefined) {
+    const price: Prisma.DecimalFilter = {};
+    if (minPrice !== undefined) price.gte = new Prisma.Decimal(minPrice);
+    if (maxPrice !== undefined) price.lte = new Prisma.Decimal(maxPrice);
+    where.price = price;
+  }
+
+  if (bedrooms !== undefined) where.bedrooms = { gte: bedrooms };
+  if (bathrooms !== undefined) where.bathrooms = { gte: bathrooms };
+  if (maxGuests !== undefined) where.maxGuests = { gte: maxGuests };
+
+  if (q) {
+    where.OR = [
+      { title: { contains: q, mode: 'insensitive' } },
+      { description: { contains: q, mode: 'insensitive' } },
+      { city: { contains: q, mode: 'insensitive' } },
+      { region: { contains: q, mode: 'insensitive' } },
+      { address: { contains: q, mode: 'insensitive' } },
+    ];
+  }
+
+  // If sorting by distance but no lat/lng, fall back to newest
+  const wantsDistance = sortBy === 'distance' && lat !== undefined && lng !== undefined;
+
+  // ------------------------------------------------------------------
+  // Distance mode — raw SQL for ordering + distance column
+  // ------------------------------------------------------------------
+  if (wantsDistance) {
+    const distanceExpr = haversineSql(lat, lng);
+
+    // Build the filtered subset with Prisma first (safer), then sort via raw
+    const allMatches = await prisma.listing.findMany({
+      where: {
+        ...where,
+        latitude: { not: null },
+        longitude: { not: null },
+      },
+      select: { id: true },
+    });
+
+    const ids = allMatches.map((l) => l.id);
+
+    if (ids.length === 0) {
+      res.json({
+        success: true,
+        data: {
+          listings: [],
+          pagination: { page, limit, total: 0, totalPages: 1 },
+          center: { lat, lng },
+        },
+      });
+      return;
+    }
+
+    const idList = Prisma.join(ids);
+
+    const rows = await prisma.$queryRaw<
+      Array<{ id: string; distance_km: number }>
+    >(Prisma.sql`
+      SELECT id, ${distanceExpr} AS distance_km
+      FROM "Listing"
+      WHERE id IN (${idList})
+      ORDER BY distance_km ASC
+      LIMIT ${limit} OFFSET ${skip}
+    `);
+
+    const rowIds = rows.map((r) => r.id);
+    const distanceMap = new Map(rows.map((r) => [r.id, Number(r.distance_km)]));
+
+    const listings = await prisma.listing.findMany({
+      where: { id: { in: rowIds } },
+      include: {
+        photos: { orderBy: { order: 'asc' }, take: 1 },
+        owner: { select: { id: true, name: true, avatarUrl: true } },
+      },
+    });
+
+    // Preserve distance ordering
+    const ordered = rowIds
+      .map((id) => listings.find((l) => l.id === id))
+      .filter((l): l is NonNullable<typeof l> => Boolean(l));
+
+    res.json({
+      success: true,
+      data: {
+        listings: ordered.map((l) => ({
+          ...l,
+          price: Number(l.price),
+          distanceKm: Number(distanceMap.get(l.id)?.toFixed(2) ?? 0),
+        })),
+        pagination: {
+          page,
+          limit,
+          total: ids.length,
+          totalPages: Math.max(1, Math.ceil(ids.length / limit)),
+        },
+        center: { lat, lng },
+      },
+    });
+    return;
+  }
+
+  // ------------------------------------------------------------------
+  // Normal mode — Prisma-only
+  // ------------------------------------------------------------------
+  const sortMap: Record<string, Prisma.ListingOrderByWithRelationInput> = {
+    newest: { createdAt: 'desc' },
+    oldest: { createdAt: 'asc' },
+    price_asc: { price: 'asc' },
+    price_desc: { price: 'desc' },
+    rating: { averageRating: 'desc' },
+  };
+  const orderBy = sortMap[sortBy] ?? sortMap.newest;
+
+  const [total, listings] = await Promise.all([
+    prisma.listing.count({ where }),
+    prisma.listing.findMany({
+      where,
+      orderBy,
+      skip,
+      take: limit,
+      include: {
+        photos: { orderBy: { order: 'asc' }, take: 1 },
+        owner: { select: { id: true, name: true, avatarUrl: true } },
+      },
+    }),
+  ]);
+
+  res.json({
+    success: true,
+    data: {
+      listings: listings.map((l) => ({ ...l, price: Number(l.price) })),
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages: Math.max(1, Math.ceil(total / limit)),
+      },
+    },
+  });
+};
+
+// ------------------------------------------------------------------
+// GET /api/search/nearby?lat=&lng=&radius=
+// ------------------------------------------------------------------
+export const nearbyListings = async (req: Request, res: Response): Promise<void> => {
+  const parsed = nearbyQuerySchema.safeParse({ query: req.query });
+  if (!parsed.success) {
+    throw new AppError(parsed.error.errors[0]?.message ?? 'Invalid query', 400);
+  }
+
+  const { lat, lng, radius, category, limit } = parsed.data.query;
+
+  const distanceExpr = haversineSql(lat, lng);
+
+  const categoryFilter = category
+    ? Prisma.sql`AND category = ${category}::"ListingCategory"`
+    : Prisma.empty;
+
+  const rows = await prisma.$queryRaw<
+    Array<{ id: string; distance_km: number }>
+  >(Prisma.sql`
+    SELECT id, ${distanceExpr} AS distance_km
+    FROM "Listing"
+    WHERE "isActive" = true
+      AND latitude IS NOT NULL
+      AND longitude IS NOT NULL
+      ${categoryFilter}
+      AND ${distanceExpr} <= ${radius}
+    ORDER BY distance_km ASC
+    LIMIT ${limit}
+  `);
+
+  if (rows.length === 0) {
+    res.json({
+      success: true,
+      data: {
+        listings: [],
+        center: { lat, lng },
+        radiusKm: radius,
+      },
+    });
+    return;
+  }
+
+  const ids = rows.map((r) => r.id);
+  const distanceMap = new Map(rows.map((r) => [r.id, Number(r.distance_km)]));
+
+  const listings = await prisma.listing.findMany({
+    where: { id: { in: ids } },
+    include: {
+      photos: { orderBy: { order: 'asc' }, take: 1 },
+      owner: { select: { id: true, name: true, avatarUrl: true } },
+    },
+  });
+
+  const ordered = ids
+    .map((id) => listings.find((l) => l.id === id))
+    .filter((l): l is NonNullable<typeof l> => Boolean(l));
+
+  res.json({
+    success: true,
+    data: {
+      listings: ordered.map((l) => ({
+        ...l,
+        price: Number(l.price),
+        distanceKm: Number(distanceMap.get(l.id)?.toFixed(2) ?? 0),
+      })),
+      center: { lat, lng },
+      radiusKm: radius,
+    },
+  });
+};
+
+// ------------------------------------------------------------------
+// GET /api/search/regions
+// Aggregate stats per region — used for the homepage "Browse by region"
+// ------------------------------------------------------------------
+export const regionStats = async (_req: Request, res: Response): Promise<void> => {
+  const rows = await prisma.$queryRaw<
+    Array<{
+      region: string;
+      listings: bigint;
+      minPrice: string | null;
+      maxPrice: string | null;
+      avgRating: number | null;
+    }>
+  >(Prisma.sql`
+    SELECT
+      region,
+      COUNT(*)::bigint          AS listings,
+      MIN(price)::text          AS "minPrice",
+      MAX(price)::text          AS "maxPrice",
+      AVG("averageRating")      AS "avgRating"
+    FROM "Listing"
+    WHERE "isActive" = true
+    GROUP BY region
+    ORDER BY listings DESC
+  `);
+
+  res.json({
+    success: true,
+    data: {
+      regions: rows.map((r) => ({
+        region: r.region,
+        listings: Number(r.listings),
+        minPrice: r.minPrice ? Number(r.minPrice) : null,
+        maxPrice: r.maxPrice ? Number(r.maxPrice) : null,
+        avgRating: r.avgRating ? Number(r.avgRating.toFixed(2)) : 0,
+      })),
+    },
+  });
+};
+
+// ------------------------------------------------------------------
+// GET /api/search/categories
+// Listing counts per category — for filter sidebar
+// ------------------------------------------------------------------
+export const categoryStats = async (_req: Request, res: Response): Promise<void> => {
+  const rows = await prisma.listing.groupBy({
+    by: ['category'],
+    where: { isActive: true },
+    _count: { _all: true },
+  });
+
+  const allCategories: ListingCategory[] = [
+    'HOTEL',
+    'LODGE',
+    'SELF_CONTAINED_ROOM',
+    'RESTAURANT',
+    'BAR',
+    'LAND',
+  ];
+
+  const countMap = new Map(rows.map((r) => [r.category, r._count._all]));
+
+  res.json({
+    success: true,
+    data: {
+      categories: allCategories.map((c) => ({
+        category: c,
+        count: countMap.get(c) ?? 0,
+      })),
+    },
+  });
+};
+
+// Keep TS happy about unused import in some configs
+void Currency;

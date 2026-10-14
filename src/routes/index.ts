@@ -1,0 +1,24 @@
+import { Router } from 'express';
+import { healthRouter } from './healthRoutes';
+import { serviceStatusRouter } from './serviceStatusRoutes';
+import { authRouter } from './authRoutes';
+import { listingRouter } from './listingRoutes';
+import { searchRouter } from './searchRoutes';
+import { bookingRouter } from './bookingRoutes';
+import { paymentRouter } from './paymentRoutes';
+import { reviewRouter } from './reviewRoutes';
+import { notificationRouter } from './notificationRoutes';
+import { messageRouter } from './messageRoutes';
+
+export const apiRouter = Router();
+
+apiRouter.use('/health', healthRouter);
+apiRouter.use('/services', serviceStatusRouter);
+apiRouter.use('/auth', authRouter);
+apiRouter.use('/listings', listingRouter);
+apiRouter.use('/search', searchRouter);
+apiRouter.use('/bookings', bookingRouter);
+apiRouter.use('/payments', paymentRouter);
+apiRouter.use('/reviews', reviewRouter);
+apiRouter.use('/notifications', notificationRouter);
+apiRouter.use('/messages', messageRouter);
