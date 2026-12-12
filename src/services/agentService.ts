@@ -178,6 +178,7 @@ async function runToolSearchListings(args: {
   currency?: string;
   category?: string;
   city?: string;
+  keyword?: string;
   nights?: number;
   guests?: number;
   sortCheapest?: boolean;
@@ -202,21 +203,32 @@ async function runToolSearchListings(args: {
   ) {
     where.category = args.category.toUpperCase() as ListingCategory;
   }
+  const andFilters: Prisma.ListingWhereInput[] = [];
   if (args.city && args.city.trim()) {
-    where.OR = [
-      { city: { contains: args.city.trim(), mode: 'insensitive' } },
-      { region: { contains: args.city.trim(), mode: 'insensitive' } },
-    ];
+    andFilters.push({
+      OR: [
+        { city: { contains: args.city.trim(), mode: 'insensitive' } },
+        { region: { contains: args.city.trim(), mode: 'insensitive' } },
+      ],
+    });
+  }
+  if (args.keyword && args.keyword.trim()) {
+    const kw = args.keyword.trim();
+    andFilters.push({
+      OR: [
+        { title: { contains: kw, mode: 'insensitive' } },
+        { description: { contains: kw, mode: 'insensitive' } },
+        { amenities: { has: kw } },
+      ],
+    });
   }
   if (args.guests && args.guests > 0) {
-    where.OR = where.OR
-      ? where.OR
-      : undefined;
-    where.AND = [
-      {
-        OR: [{ maxGuests: null }, { maxGuests: { gte: Math.round(args.guests) } }],
-      },
-    ];
+    andFilters.push({
+      OR: [{ maxGuests: null }, { maxGuests: { gte: Math.round(args.guests) } }],
+    });
+  }
+  if (andFilters.length > 0) {
+    where.AND = andFilters;
   }
 
   const raw = await prisma.listing.findMany({
@@ -611,6 +623,67 @@ function parseFallbackIntent(text: string) {
     lower.includes('elevator') ||
     lower.includes('lift');
 
+  const asksCancellation =
+    lower.includes('cancel') ||
+    lower.includes('refund') ||
+    lower.includes('ghairi') ||
+    lower.includes('rudisha pesa') ||
+    lower.includes('rejesha') ||
+    lower.includes('kukatisha');
+
+  const asksVerificationSafety =
+    lower.includes('safe') ||
+    lower.includes('scam') ||
+    lower.includes('verify') ||
+    lower.includes('verified') ||
+    lower.includes('usalama') ||
+    lower.includes('uthibitisho') ||
+    lower.includes('uhakika') ||
+    lower.includes('hati') ||
+    lower.includes('title deed') ||
+    /\bnida\b/i.test(lower);
+
+  const asksRegisterOwnerOrDriver =
+    ((lower.includes('list my') ||
+      lower.includes('upload') ||
+      lower.includes('register') ||
+      lower.includes('become') ||
+      lower.includes('sajili') ||
+      lower.includes('pakia') ||
+      lower.includes('kuwa')) &&
+      (lower.includes('property') ||
+        lower.includes('hotel') ||
+        lower.includes('driver') ||
+        lower.includes('owner') ||
+        lower.includes('nyumba') ||
+        lower.includes('dereva') ||
+        lower.includes('mwenye'))) ||
+    false;
+
+  const asksBookingHow =
+    !budget &&
+    !category &&
+    (lower.includes('how to book') ||
+      lower.includes('how do i book') ||
+      lower.includes('book a') ||
+      lower.includes('nawekaje nafasi') ||
+      lower.includes('kuweka nafasi') ||
+      lower.includes('check-in') ||
+      lower.includes('check in'));
+
+  const AMENITY_KEYWORD_MAP: Array<[RegExp, string]> = [
+    [/\bwifi\b|wi-fi|internet|mtandao/i, 'WiFi'],
+    [/\bpool\b|swimming|bwawa/i, 'Pool'],
+    [/\bbreakfast\b|kifungua kinywa/i, 'Breakfast'],
+    [/\bparking\b|maegesho/i, 'Parking'],
+    [/\bsea view\b|bahari/i, 'Sea View'],
+    [/\bmountain view\b|mlima/i, 'Mountain View'],
+    [/\bgym\b/i, 'Gym'],
+    [/\bac\b|air conditioning|kiyoyozi/i, 'AC'],
+    [/\bsafari\b|game drive/i, 'Game Drives'],
+  ];
+  const matchedKeyword = AMENITY_KEYWORD_MAP.find(([rx]) => rx.test(lower))?.[1];
+
   const isGreetingOrHow =
     (!category &&
       !budget &&
@@ -620,7 +693,12 @@ function parseFallbackIntent(text: string) {
       !asksCurrency &&
       !asksOwnerDirect &&
       !asksFloorsOr3D &&
-      (lower.length < 35 ||
+      !asksCancellation &&
+      !asksVerificationSafety &&
+      !asksRegisterOwnerOrDriver &&
+      !asksBookingHow &&
+      !matchedKeyword &&
+      (lower.length < 30 ||
         lower.includes('how does') ||
         lower.includes('inafanya kazi') ||
         lower.includes('nyumbalink ni nini') ||
@@ -633,6 +711,20 @@ function parseFallbackIntent(text: string) {
         lower.includes('mambo'))) ||
     false;
 
+  const hasPropertySearchVerb =
+    /\b(find|search|show|stay|stays|accommodation|place|places|property|properties|rent|tafuta|nitafutie|pata|mahali|malazi)\b/i.test(
+      lower
+    );
+
+  const hasExplicitSearchSignal = Boolean(
+    category ||
+      budget ||
+      city ||
+      sortCheapest ||
+      matchedKeyword ||
+      (wantsAnyCity && hasPropertySearchVerb)
+  );
+
   const isSwahili = detectSwahiliText(text);
 
   return {
@@ -642,6 +734,8 @@ function parseFallbackIntent(text: string) {
     city,
     wantsAnyCity,
     sortCheapest,
+    matchedKeyword,
+    hasExplicitSearchSignal,
     wantsRide,
     wantsRideStatus,
     isAirportPickup,
@@ -649,6 +743,10 @@ function parseFallbackIntent(text: string) {
     asksCurrency,
     asksOwnerDirect,
     asksFloorsOr3D,
+    asksCancellation,
+    asksVerificationSafety,
+    asksRegisterOwnerOrDriver,
+    asksBookingHow,
     isGreetingOrHow,
     isSwahili,
   };
@@ -1047,16 +1145,37 @@ export const runAgentChat = async (params: {
       reply = intent.isSwahili
         ? `Ndiyo! Kwa hoteli, lodge, na nyumba za kupangisha zenye ghorofa, fungua ukurasa wa nyumba kisha utumie **Mwonekano wa 3D (3D Building Selector)** kuona kila ghorofa, namba ya chumba, upande wa view (Bahari/Mlima/Mji), na picha ya 360° kabla ya kuweka nafasi:`
         : `Yes! On multi-story hotels, lodges, and apartments, open any listing to use the interactive **3D Building Selector** — pick your exact floor, room number, view direction, elevator/balcony amenities, and 360° room preview before booking:`;
+    } else if (intent.asksCancellation) {
+      reply = intent.isSwahili
+        ? `Unaweza kughairi (cancel) booking yako muda wowote kabla ya tarehe ya kuingia kupitia ukurasa wa **Bookings**. Kama bado hujalipa au umeghairi ndani ya muda uliokubaliwa na mwenye nyumba, ombi linafutwa bila gharama, na malipo ya AzamPay/M-Pesa yanashughulikiwa kulingana na masharti ya tangazo.`
+        : `You can cancel a booking anytime before check-in from your **Bookings** page. Unpaid bookings cancel immediately with zero charge, and paid bookings follow the host's cancellation & refund terms shown on the listing.`;
+    } else if (intent.asksVerificationSafety) {
+      reply = intent.isSwahili
+        ? `Ndiyo! NyumbaLink inathibitisha vitambulisho (NIDA/Passport) vya wamiliki wa nyumba, viwanja (hati miliki) na madereva wote (NyumbaRide). Matangazo yenye tiki ya **Verified** yamekaguliwa, na unaweza kutumia PIN maalum (Start PIN) unapopanda usafiri pamoja na kufuatilia dereva mubashara kwa usalama.`
+        : `Yes! NyumbaLink verifies owner & driver IDs (NIDA/Passport/Driving License + LATRA permit for drivers). Look for the **Verified** badge on listings, inspect photos & reviews, and use your private **Start PIN** plus live GPS tracking on every NyumbaRide.`;
+    } else if (intent.asksRegisterOwnerOrDriver) {
+      reply = intent.isSwahili
+        ? `• **Kusajili Nyumba/Lodge/Kiwanja:** Fungua **/become-owner** kisha tumia **/list-property** — huna haja ya kujua Latitude/Longitude, bonyeza tu **Use My Current GPS** au andika jina la kijiji/mtaa!\n• **Kuwa Dereva wa NyumbaRide:** Fungua **/dashboard/driver** kupakia leseni, kibali cha LATRA, na picha ya gari/boda/bajaji.`
+        : `• **List a Property or Land:** Visit **/become-owner** and then **/list-property** — no coordinates needed, just tap **Use My Current GPS** or type your street/village!\n• **Become a NyumbaRide Driver:** Visit **/dashboard/driver** to submit your license, LATRA permit, and vehicle details.`;
+    } else if (intent.asksBookingHow) {
+      reply = intent.isSwahili
+        ? `Kuweka nafasi ni rahisi sana:\n1. Chagua nyumba, lodge, au chumba unachotaka (au tumia **3D Building Selector** kwa majengo yenye ghorofa).\n2. Chagua tarehe za kuingia/kutoka na idadi ya wageni.\n3. Bonyeza **Book Now** na ulipe kupitia AzamPay / M-Pesa / Cash, au niambie *"Niandalie booking ya..."* hapa chini!`
+        : `Booking on NyumbaLink takes 3 quick steps:\n1. Pick a stay or room (or select an exact floor & room on the **3D Building Selector**).\n2. Choose your check-in/check-out dates and guest count.\n3. Click **Book Now** and complete payment via AzamPay, M-Pesa, or Cash — or ask me to check availability for you right here!`;
     } else if (intent.isGreetingOrHow) {
       reply = intent.isSwahili
         ? `Habari! Mimi ni **Ask Nyumba**, msaidizi wako wa NyumbaLink Tanzania. Ninaweza kukusaidia:\n• Kutafuta hoteli, lodge, vyumba vya kujitegemea, migahawa, au viwanja kwa bajeti yako (mfano: *"Nina 250,000 TZS, nitafutie lodge Arusha"*)\n• Kuomba usafiri wa NyumbaRide (Boda, Bajaji, Gari, Safari Van, Airport Pickup) na kufuatilia dereva mubashara\n• Kukokotoa TZS/USD, malipo ya AzamPay/M-Pesa, na kuwasiliana na mwenye nyumba moja kwa moja.`
         : `Hello! I am **Ask Nyumba**, your bilingual Tanzania travel & property assistant. Ask me to:\n• Find hotels, lodges, self-contained rooms, restaurants, bars, or land by budget (e.g. *"Find me a cheap room in Arusha under 600,000 TZS"*)\n• Request a **NyumbaRide** (Boda, Bajaji, Economy, Comfort, Safari Van, Airport Transfer) with live driver tracking\n• Check payment methods, 3D floor/room views, TZS/USD conversion, or connect directly with verified owners.`;
+    } else if (!intent.hasExplicitSearchSignal) {
+      reply = intent.isSwahili
+        ? `Swali zuri! Kwa maswali maalum nje ya orodha ya moja kwa moja (kama taratibu za kipekee au makubaliano maalum), unaweza kuwasiliana moja kwa moja na mwenye nyumba kupitia WhatsApp/Simu kwenye ukurasa wa tangazo, au timu yetu ya Msaada kwenye **/contact**.\n\nUnaweza pia kuniuliza hapa kuhusu: **bajeti ya chumba/lodge**, **kiwanja**, **huduma (WiFi/Pool)**, **malipo**, **3D ghorofa**, au **usafiri wa NyumbaRide**.`
+        : `Great question! For specialized inquiries beyond live property listings and ride quotes, you can message or call the verified property owner directly from any listing page, or reach our Support team on **/contact**.\n\nYou can also ask me right here about: **stays or land by budget**, **amenities (WiFi, Pool, Breakfast)**, **payments**, **3D floor selection**, or booking a **NyumbaRide**!`;
     } else {
       let searchRes = await runToolSearchListings({
         budget: intent.budget,
         currency: intent.currency,
         category: intent.category,
         city,
+        keyword: intent.matchedKeyword,
         sortCheapest: intent.sortCheapest,
         userLat: params.userLat,
         userLng: params.userLng,
@@ -1069,6 +1188,7 @@ export const runAgentChat = async (params: {
           currency: intent.currency,
           category: intent.category,
           city: undefined,
+          keyword: intent.matchedKeyword,
           sortCheapest: intent.sortCheapest,
           userLat: params.userLat,
           userLng: params.userLng,
