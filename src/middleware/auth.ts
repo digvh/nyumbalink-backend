@@ -34,7 +34,6 @@ export const requireAuth = async (
     next(new AppError('Invalid or expired token', 401));
   }
 };
-
 /**
  * Role gate — use after requireAuth.
  * Example: router.post('/admin/x', requireAuth, requireRole('ADMIN'), handler)

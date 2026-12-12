@@ -74,9 +74,10 @@ enum NotificationType {
 
 model User {
   id                   String             @id @default(cuid())
-  phone                String             @unique
+  phone                String?            @unique
   email                String?            @unique
   passwordHash         String?
+  googleId             String?            @unique
   name                 String?
   avatarUrl            String?
   role                 Role               @default(GUEST)
@@ -98,8 +99,11 @@ model User {
   sentMessages     Message[]      @relation("SentMessages")
   receivedMessages Message[]      @relation("ReceivedMessages")
   reports          Report[]       @relation("ReporterReports")
+  ownerRequest     OwnerRequest?
 
   @@index([phone])
+  @@index([email])
+  @@index([googleId])
   @@index([role])
 }
 
@@ -281,5 +285,26 @@ model Report {
   listing  Listing? @relation(fields: [listingId], references: [id])
 
   @@index([reporterId])
+  @@index([status])
+}
+
+model OwnerRequest {
+  id           String    @id @default(cuid())
+  userId       String    @unique
+  fullName     String
+  phone        String
+  idType       String
+  idNumber     String
+  businessName String?
+  reason       String
+  status       String    @default("PENDING")
+  adminNote    String?
+  reviewedAt   DateTime?
+  reviewedBy   String?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
   @@index([status])
 }

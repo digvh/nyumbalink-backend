@@ -1,4 +1,6 @@
+// src/routes/authRoutes.ts
 import { Router } from 'express';
+import passport from 'passport';
 import {
   register,
   verifyOtp,
@@ -8,22 +10,96 @@ import {
   refresh,
   becomeOwner,
 } from '../controllers/authController';
-import { asyncHandler } from '../middleware/errorHandler';
+import {
+  registerWithPassword,
+  loginWithPassword,
+  setPassword,
+  linkedMethods,
+} from '../controllers/passwordController';
+import { googleCallback, unlinkGoogle } from '../controllers/googleController';
+import {
+  requestOwner,
+  getOwnerRequest,
+} from '../controllers/ownerRequestController';
+import { asyncHandler, AppError } from '../middleware/errorHandler';
 import { validate } from '../middleware/validate';
 import { requireAuth } from '../middleware/auth';
+import { serviceStatus } from '../config';
 import {
   registerSchema,
   requestOtpSchema,
   verifyOtpSchema,
   refreshTokenSchema,
 } from '../validators/authValidators';
+import {
+  passwordRegisterSchema,
+  passwordLoginSchema,
+  setPasswordSchema,
+} from '../validators/passwordValidators';
+import { ownerRequestSchema } from '../validators/ownerRequestValidators';
 
 export const authRouter = Router();
 
+// ---------- Phone OTP ----------
 authRouter.post('/register', validate(registerSchema), asyncHandler(register));
 authRouter.post('/verify-otp', validate(verifyOtpSchema), asyncHandler(verifyOtp));
 authRouter.post('/login', validate(requestOtpSchema), asyncHandler(login));
 authRouter.post('/resend-otp', validate(requestOtpSchema), asyncHandler(resendOtp));
+
+// ---------- Password ----------
+authRouter.post(
+  '/register-password',
+  validate(passwordRegisterSchema),
+  asyncHandler(registerWithPassword)
+);
+authRouter.post(
+  '/login-password',
+  validate(passwordLoginSchema),
+  asyncHandler(loginWithPassword)
+);
+authRouter.post(
+  '/set-password',
+  requireAuth,
+  validate(setPasswordSchema),
+  asyncHandler(setPassword)
+);
+
+// ---------- Google OAuth ----------
+if (serviceStatus.google) {
+  authRouter.get('/google', passport.authenticate('google', { session: false }));
+
+  authRouter.get(
+    '/google/callback',
+    passport.authenticate('google', {
+      session: false,
+      failureRedirect: '/api/auth/google/failure',
+    }),
+    asyncHandler(googleCallback)
+  );
+
+  authRouter.get('/google/failure', (_req, res) => {
+    const frontendUrl = process.env.FRONTEND_URL ?? 'http://localhost:3000';
+    res.redirect(`${frontendUrl}/login?error=google_auth_failed`);
+  });
+} else {
+  authRouter.get('/google', (_req, _res, next) =>
+    next(new AppError('Google sign-in is coming soon.', 503))
+  );
+}
+
+authRouter.post('/google/unlink', requireAuth, asyncHandler(unlinkGoogle));
+
+// ---------- Owner requests ----------
+authRouter.post(
+  '/request-owner',
+  requireAuth,
+  validate(ownerRequestSchema),
+  asyncHandler(requestOwner)
+);
+authRouter.get('/owner-request', requireAuth, asyncHandler(getOwnerRequest));
+
+// ---------- Common ----------
 authRouter.post('/refresh', validate(refreshTokenSchema), asyncHandler(refresh));
 authRouter.get('/me', requireAuth, asyncHandler(me));
+authRouter.get('/linked-methods', requireAuth, asyncHandler(linkedMethods));
 authRouter.post('/become-owner', requireAuth, asyncHandler(becomeOwner));

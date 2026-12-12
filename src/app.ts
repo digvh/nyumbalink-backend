@@ -2,11 +2,13 @@ import express, { Application } from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import morgan from 'morgan';
+import session from 'express-session';
+import passport from 'passport';
 import path from 'path';
 import { config, isDevelopment } from './config';
+import { configurePassport } from './config/passport';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler';
 import { apiRouter } from './routes';
-
 export const createApp = (): Application => {
   const app = express();
 
@@ -27,8 +29,27 @@ export const createApp = (): Application => {
     })
   );
 
-  app.use(express.json({ limit: '10mb' }));
+    app.use(express.json({ limit: '10mb' }));
   app.use(express.urlencoded({ extended: true }));
+
+  // Tiny session store — used only by Passport during the OAuth handshake.
+  // Authentication state for the app lives in JWTs, not this session.
+  app.use(
+    session({
+      secret: config.google.sessionSecret,
+      resave: false,
+      saveUninitialized: false,
+      cookie: {
+        secure: !isDevelopment, // HTTPS only in production
+        httpOnly: true,
+        maxAge: 10 * 60 * 1000, // 10 minutes — enough for OAuth flow
+        sameSite: 'lax',
+      },
+    })
+  );
+
+  configurePassport();
+  app.use(passport.initialize());
 
   if (isDevelopment) {
     app.use(morgan('dev'));

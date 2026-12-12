@@ -1,3 +1,4 @@
+// src/routes/index.ts
 import { Router } from 'express';
 import { healthRouter } from './healthRoutes';
 import { serviceStatusRouter } from './serviceStatusRoutes';
@@ -9,6 +10,7 @@ import { paymentRouter } from './paymentRoutes';
 import { reviewRouter } from './reviewRoutes';
 import { notificationRouter } from './notificationRoutes';
 import { messageRouter } from './messageRoutes';
+import { adminRouter } from './adminRoutes';
 
 export const apiRouter = Router();
 
@@ -22,3 +24,4 @@ apiRouter.use('/payments', paymentRouter);
 apiRouter.use('/reviews', reviewRouter);
 apiRouter.use('/notifications', notificationRouter);
 apiRouter.use('/messages', messageRouter);
+apiRouter.use('/admin', adminRouter);

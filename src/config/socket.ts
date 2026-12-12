@@ -13,7 +13,7 @@ import {
 interface SocketUser {
   id: string;
   role: string;
-  phone: string;
+  phone: string | null;
 }
 
 interface AuthedSocket extends Socket {

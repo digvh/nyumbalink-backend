@@ -1,16 +1,13 @@
+// src/controllers/authController.ts
 import { Request, Response } from 'express';
 import { prisma } from '../config/database';
 import { AppError } from '../middleware/errorHandler';
 import {
   normalizeTanzaniaPhone,
   isValidTanzaniaPhone,
-  generateOtp,
 } from '../utils/helpers';
 import { signAccessToken, signRefreshToken, verifyRefreshToken } from '../utils/jwt';
-import { sendSms } from '../services/smsService';
-import { logger } from '../utils/logger';
-
-const OTP_TTL_MINUTES = 10;
+import { createAndSendOtp, OTP_TTL_MINUTES } from '../services/otpService';
 
 // ------------------------------------------------------------------
 // Helpers
@@ -23,7 +20,7 @@ const issueTokens = (userId: string, role: string) => ({
 
 const buildUserResponse = (user: {
   id: string;
-  phone: string;
+  phone: string | null;
   name: string | null;
   email: string | null;
   role: string;
@@ -41,34 +38,9 @@ const buildUserResponse = (user: {
   idVerificationStatus: user.idVerificationStatus,
 });
 
-const deliverOtp = async (phone: string, code: string): Promise<void> => {
-  const message = `NyumbaLink verification code: ${code}. Valid for ${OTP_TTL_MINUTES} minutes. Never share this code.`;
-  const sent = await sendSms(phone, message);
-  if (!sent) {
-    logger.warn(`📱 [OTP for ${phone}] → ${code}`);
-  }
-};
-
-const createAndSendOtp = async (phone: string): Promise<void> => {
-  await prisma.otpCode.updateMany({
-    where: { phone, used: false },
-    data: { used: true },
-  });
-
-  const code = generateOtp();
-  const expiresAt = new Date(Date.now() + OTP_TTL_MINUTES * 60 * 1000);
-
-  await prisma.otpCode.create({ data: { phone, code, expiresAt } });
-  await deliverOtp(phone, code);
-};
-
 // ------------------------------------------------------------------
-// Controllers
+// POST /api/auth/register  (phone-OTP only — kept for backward compat)
 // ------------------------------------------------------------------
-
-/**
- * POST /api/auth/register
- */
 export const register = async (req: Request, res: Response): Promise<void> => {
   const { phone: rawPhone, name, email } = req.body as {
     phone: string;
@@ -83,7 +55,10 @@ export const register = async (req: Request, res: Response): Promise<void> => {
 
   const existing = await prisma.user.findUnique({ where: { phone } });
   if (existing) {
-    throw new AppError('This phone number is already registered. Please log in.', 409);
+    throw new AppError(
+      'This phone number is already registered. Please log in.',
+      409
+    );
   }
 
   const user = await prisma.user.create({
@@ -109,9 +84,9 @@ export const register = async (req: Request, res: Response): Promise<void> => {
   });
 };
 
-/**
- * POST /api/auth/verify-otp
- */
+// ------------------------------------------------------------------
+// POST /api/auth/verify-otp
+// ------------------------------------------------------------------
 export const verifyOtp = async (req: Request, res: Response): Promise<void> => {
   const { phone: rawPhone, code } = req.body as { phone: string; code: string };
 
@@ -122,10 +97,7 @@ export const verifyOtp = async (req: Request, res: Response): Promise<void> => {
     orderBy: { createdAt: 'desc' },
   });
 
-  if (!record) {
-    throw new AppError('Invalid or already-used OTP', 400);
-  }
-
+  if (!record) throw new AppError('Invalid or already-used OTP', 400);
   if (record.expiresAt < new Date()) {
     throw new AppError('OTP has expired. Please request a new one.', 400);
   }
@@ -147,9 +119,7 @@ export const verifyOtp = async (req: Request, res: Response): Promise<void> => {
     });
   }
 
-  if (!user.isActive) {
-    throw new AppError('This account is disabled', 403);
-  }
+  if (!user.isActive) throw new AppError('This account is disabled', 403);
 
   const tokens = issueTokens(user.id, user.role);
 
@@ -163,21 +133,16 @@ export const verifyOtp = async (req: Request, res: Response): Promise<void> => {
   });
 };
 
-/**
- * POST /api/auth/login
- */
+// ------------------------------------------------------------------
+// POST /api/auth/login  (phone-OTP login only)
+// ------------------------------------------------------------------
 export const login = async (req: Request, res: Response): Promise<void> => {
   const { phone: rawPhone } = req.body as { phone: string };
-
   const phone = normalizeTanzaniaPhone(rawPhone);
 
   const user = await prisma.user.findUnique({ where: { phone } });
-  if (!user) {
-    throw new AppError('No account with this phone number. Please register.', 404);
-  }
-  if (!user.isActive) {
-    throw new AppError('This account is disabled', 403);
-  }
+  if (!user) throw new AppError('No account with this phone number. Please register.', 404);
+  if (!user.isActive) throw new AppError('This account is disabled', 403);
 
   await createAndSendOtp(phone);
 
@@ -193,12 +158,11 @@ export const login = async (req: Request, res: Response): Promise<void> => {
   });
 };
 
-/**
- * POST /api/auth/resend-otp
- */
+// ------------------------------------------------------------------
+// POST /api/auth/resend-otp  (30-second rate limit)
+// ------------------------------------------------------------------
 export const resendOtp = async (req: Request, res: Response): Promise<void> => {
   const { phone: rawPhone } = req.body as { phone: string };
-
   const phone = normalizeTanzaniaPhone(rawPhone);
 
   const recent = await prisma.otpCode.findFirst({
@@ -222,24 +186,19 @@ export const resendOtp = async (req: Request, res: Response): Promise<void> => {
   });
 };
 
-/**
- * GET /api/auth/me  (protected)
- */
+// ------------------------------------------------------------------
+// GET /api/auth/me
+// ------------------------------------------------------------------
 export const me = async (req: Request, res: Response): Promise<void> => {
   if (!req.user) throw new AppError('Authentication required', 401);
-
   const user = await prisma.user.findUnique({ where: { id: req.user.id } });
   if (!user) throw new AppError('User not found', 404);
-
-  res.json({
-    success: true,
-    data: { user: buildUserResponse(user) },
-  });
+  res.json({ success: true, data: { user: buildUserResponse(user) } });
 };
 
-/**
- * POST /api/auth/refresh
- */
+// ------------------------------------------------------------------
+// POST /api/auth/refresh
+// ------------------------------------------------------------------
 export const refresh = async (req: Request, res: Response): Promise<void> => {
   const { refreshToken } = req.body as { refreshToken: string };
 
@@ -256,18 +215,12 @@ export const refresh = async (req: Request, res: Response): Promise<void> => {
   }
 
   const tokens = issueTokens(user.id, user.role);
-
-  res.json({
-    success: true,
-    data: tokens,
-  });
+  res.json({ success: true, data: tokens });
 };
 
-/**
- * POST /api/auth/become-owner  (protected)
- * Upgrades the current user from GUEST → OWNER.
- * OWNER and ADMIN users get a 400 (already an owner).
- */
+// ------------------------------------------------------------------
+// POST /api/auth/become-owner
+// ------------------------------------------------------------------
 export const becomeOwner = async (req: Request, res: Response): Promise<void> => {
   if (!req.user) throw new AppError('Authentication required', 401);
 

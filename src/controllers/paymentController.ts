@@ -87,7 +87,14 @@ export const initiatePayment = async (
   }
 
   // Reuse or create the payment row
-  const phone = normalizeTanzaniaPhone(rawPhone ?? req.user.phone);
+  const phoneSource = rawPhone ?? req.user.phone;
+if (!phoneSource) {
+  throw new AppError(
+    'No phone number on file. Please add a phone number to your profile before paying with M-Pesa.',
+    400
+  );
+}
+const phone = normalizeTanzaniaPhone(phoneSource);
 
   let payment = await prisma.payment.findUnique({ where: { bookingId } });
   if (payment && payment.status === 'SUCCESS') {

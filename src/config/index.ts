@@ -55,10 +55,19 @@ export const config = {
     callbackUrl: optional('MPESA_CALLBACK_URL'),
   },
 
-  africastalking: {
+   africastalking: {
     username: optional('AT_USERNAME'),
     apiKey: optional('AT_API_KEY'),
     senderId: optional('AT_SENDER_ID'),
+  },
+
+  google: {
+    clientId: optional('GOOGLE_CLIENT_ID'),
+    clientSecret: optional('GOOGLE_CLIENT_SECRET'),
+    callbackUrl:
+      optional('GOOGLE_CALLBACK_URL') ??
+      `http://localhost:${port}/api/auth/google/callback`,
+    sessionSecret: optional('SESSION_SECRET') ?? 'dev-session-secret-change-me',
   },
 } as const;
 
@@ -78,6 +87,7 @@ export const serviceStatus = {
       config.mpesa.passkey
   ),
   sms: Boolean(config.africastalking.username && config.africastalking.apiKey),
+  google: Boolean(config.google.clientId && config.google.clientSecret),
 } as const;
 
 export const isProduction = config.env === 'production';

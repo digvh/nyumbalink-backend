@@ -199,7 +199,13 @@ export const whatsappLink = async (req: Request, res: Response): Promise<void> =
   });
   if (!target) throw new AppError('User not found', 404);
 
-  // Strip all non-digits, then strip leading +
+  if (!target.phone) {
+    throw new AppError(
+      'This user has not set a phone number, so WhatsApp is unavailable.',
+      400
+    );
+  }
+
   const digits = target.phone.replace(/\D/g, '');
   const whatsappUrl = `https://wa.me/${digits}`;
 
@@ -213,7 +219,6 @@ export const whatsappLink = async (req: Request, res: Response): Promise<void> =
     },
   });
 };
-
 // ------------------------------------------------------------------
 // GET /api/messages/:userId
 // ------------------------------------------------------------------
