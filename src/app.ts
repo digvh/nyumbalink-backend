@@ -11,6 +11,7 @@ import { errorHandler, notFoundHandler } from './middleware/errorHandler';
 import { apiRouter } from './routes';
 export const createApp = (): Application => {
   const app = express();
+  app.set('trust proxy', 1);
 
   app.use(
     helmet({
@@ -24,6 +25,7 @@ export const createApp = (): Application => {
         config.frontendUrl,
         'http://localhost:3000',
         'http://localhost:3001',
+        /^https:\/\/nyumba-link.*\.vercel\.app$/,
       ],
       credentials: true,
     })

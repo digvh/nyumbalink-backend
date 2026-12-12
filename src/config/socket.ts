@@ -39,6 +39,7 @@ export const attachSocketServer = (httpServer: HTTPServer): IOServer => {
         config.frontendUrl,
         'http://localhost:3000',
         'http://localhost:3001',
+        /^https:\/\/nyumba-link.*\.vercel\.app$/,
       ],
       credentials: true,
     },
