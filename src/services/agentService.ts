@@ -8,16 +8,36 @@ import { geocodePlace, haversineMeters } from './routingService';
 export interface AgentListingCard {
   id: string;
   title: string;
+  description: string;
   category: string;
   city: string;
   region: string;
+  address?: string | null;
   priceTzs: number;
+  priceUsd: number;
   priceUnit: string;
+  nights: number;
   totalEstimatedTzs: number;
+  totalEstimatedUsd: number;
   withinBudget: boolean;
   averageRating: number;
+  reviewCount: number;
+  bedrooms?: number | null;
+  bathrooms?: number | null;
+  maxGuests?: number | null;
+  amenities: string[];
+  ownerName?: string | null;
+  isVerified: boolean;
+  latitude?: number | null;
+  longitude?: number | null;
   distanceKm?: number;
   photoUrl?: string;
+}
+
+export interface AgentRideContext {
+  city: string;
+  pickup: { address: string; lat: number; lng: number };
+  dropoff: { address: string; lat: number; lng: number };
 }
 
 export interface AgentPendingAction {
@@ -31,6 +51,7 @@ export interface AgentReplyPayload {
   reply: string;
   listings: AgentListingCard[];
   rideOptions: Awaited<ReturnType<typeof estimateAllVehicleOptions>>;
+  rideContext: AgentRideContext | null;
   pendingAction: AgentPendingAction | null;
   mode: 'gemini' | 'smart-fallback';
 }
@@ -53,6 +74,32 @@ const FUNCTION_DECLARATIONS = [
         nights: { type: 'NUMBER', description: 'Number of nights for nightly stays (default 1)' },
         guests: { type: 'NUMBER', description: 'Number of guests' },
       },
+    },
+  },
+  {
+    name: 'getListingDetails',
+    description:
+      'Get full accurate details for a single listing by ID (address, amenities, bedrooms, bathrooms, max guests, owner name, rating, coordinates).',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        listingId: { type: 'STRING' },
+      },
+      required: ['listingId'],
+    },
+  },
+  {
+    name: 'checkAvailability',
+    description:
+      'Check if a listing has overlapping bookings for the requested dates.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        listingId: { type: 'STRING' },
+        checkIn: { type: 'STRING', description: 'ISO date YYYY-MM-DD' },
+        checkOut: { type: 'STRING', description: 'ISO date YYYY-MM-DD' },
+      },
+      required: ['listingId'],
     },
   },
   {
@@ -100,6 +147,17 @@ const FUNCTION_DECLARATIONS = [
     },
   },
   {
+    name: 'getRideStatus',
+    description:
+      'Get the current active ride status, driver name, phone, vehicle plate, live driver location, and start PIN for the logged-in user.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        rideId: { type: 'STRING' },
+      },
+    },
+  },
+  {
     name: 'convertCurrency',
     description: 'Convert an amount between TZS and USD.',
     parameters: {
@@ -119,9 +177,10 @@ async function runToolSearchListings(args: {
   category?: string;
   city?: string;
   nights?: number;
+  guests?: number;
   userLat?: number;
   userLng?: number;
-}): Promise<{ listings: AgentListingCard[]; budgetTzs?: number }> {
+}): Promise<{ listings: AgentListingCard[]; budgetTzs?: number; tzsPerUsd: number }> {
   const tzsPerUsd = await getTzsPerUsd();
   const nights = Math.max(1, Math.round(args.nights ?? 1));
   const budgetTzs =
@@ -146,18 +205,31 @@ async function runToolSearchListings(args: {
       { region: { contains: args.city.trim(), mode: 'insensitive' } },
     ];
   }
+  if (args.guests && args.guests > 0) {
+    where.OR = where.OR
+      ? where.OR
+      : undefined;
+    where.AND = [
+      {
+        OR: [{ maxGuests: null }, { maxGuests: { gte: Math.round(args.guests) } }],
+      },
+    ];
+  }
 
   const raw = await prisma.listing.findMany({
     where,
     include: {
       photos: { orderBy: { order: 'asc' }, take: 1 },
+      owner: { select: { name: true, idVerificationStatus: true } },
     },
     take: 40,
   });
 
   const mapped: AgentListingCard[] = raw.map((l) => {
     const priceTzs = Number(l.price);
+    const priceUsd = Number((priceTzs / tzsPerUsd).toFixed(2));
     const totalEstimatedTzs = l.priceUnit === 'night' ? priceTzs * nights : priceTzs;
+    const totalEstimatedUsd = Number((totalEstimatedTzs / tzsPerUsd).toFixed(2));
     const distanceKm =
       args.userLat != null &&
       args.userLng != null &&
@@ -168,14 +240,28 @@ async function runToolSearchListings(args: {
     return {
       id: l.id,
       title: l.title,
+      description: l.description.slice(0, 140),
       category: l.category,
       city: l.city,
       region: l.region,
+      address: l.address,
       priceTzs,
+      priceUsd,
       priceUnit: l.priceUnit,
+      nights,
       totalEstimatedTzs,
+      totalEstimatedUsd,
       withinBudget: budgetTzs ? totalEstimatedTzs <= budgetTzs : true,
       averageRating: l.averageRating,
+      reviewCount: l.reviewCount,
+      bedrooms: l.bedrooms,
+      bathrooms: l.bathrooms,
+      maxGuests: l.maxGuests,
+      amenities: (l.amenities ?? []).slice(0, 6),
+      ownerName: l.owner?.name ?? null,
+      isVerified: l.isVerified || l.owner?.idVerificationStatus === 'VERIFIED',
+      latitude: l.latitude,
+      longitude: l.longitude,
       distanceKm,
       photoUrl: l.photos[0]?.url,
     };
@@ -191,14 +277,13 @@ async function runToolSearchListings(args: {
     });
 
   if (within.length > 0) {
-    return { listings: within.slice(0, 5), budgetTzs };
+    return { listings: within.slice(0, 5), budgetTzs, tzsPerUsd };
   }
 
-  // Closest options slightly over budget
   const closest = [...mapped]
     .sort((a, b) => a.totalEstimatedTzs - b.totalEstimatedTzs)
     .slice(0, 4);
-  return { listings: closest, budgetTzs };
+  return { listings: closest, budgetTzs, tzsPerUsd };
 }
 
 async function runToolVehicleOptions(args: {
@@ -211,7 +296,7 @@ async function runToolVehicleOptions(args: {
   const city = args.city || 'Arusha';
   let pickupLat = args.userLat ?? -3.3694;
   let pickupLng = args.userLng ?? 36.6946;
-  let pickupName = 'Your current location';
+  let pickupName = args.userLat != null ? 'Your current GPS location' : `${city} City Centre`;
 
   if (args.pickupQuery) {
     const geo = await geocodePlace(args.pickupQuery, city);
@@ -235,15 +320,18 @@ async function runToolVehicleOptions(args: {
     city,
   });
 
-  return {
+  const context: AgentRideContext = {
     city,
     pickup: { address: pickupName, lat: pickupLat, lng: pickupLng },
     dropoff: { address: dropoffName, lat: dropoffLat, lng: dropoffLng },
+  };
+
+  return {
+    ...context,
     options,
   };
 }
 
-// Simple Swahili/English fallback parser when GEMINI_API_KEY is not configured yet
 function parseFallbackIntent(text: string) {
   const lower = text.toLowerCase();
 
@@ -282,7 +370,11 @@ function parseFallbackIntent(text: string) {
     lower.includes('usafiri') ||
     lower.includes('airport') ||
     lower.includes('pickup') ||
+    lower.includes('jro') ||
     lower.includes('take me');
+
+  const isAirportPickup =
+    lower.includes('airport') || lower.includes('jro') || lower.includes('ark') || lower.includes('pickup');
 
   const isSwahili =
     lower.includes('nina') ||
@@ -292,7 +384,7 @@ function parseFallbackIntent(text: string) {
     lower.includes('usafiri') ||
     lower.includes('habari');
 
-  return { budget, currency, category, city, wantsRide, isSwahili };
+  return { budget, currency, category, city, wantsRide, isAirportPickup, isSwahili };
 }
 
 export const runAgentChat = async (params: {
@@ -306,7 +398,6 @@ export const runAgentChat = async (params: {
 }): Promise<AgentReplyPayload> => {
   await ensurePlatformDefaults();
 
-  // Check if AI agent is enabled and enforce daily limit
   const [enabledSetting, limitSetting] = await Promise.all([
     prisma.platformSetting.findUnique({ where: { key: 'ai_agent_enabled' } }),
     prisma.platformSetting.findUnique({ where: { key: 'ai_daily_limit' } }),
@@ -330,7 +421,6 @@ export const runAgentChat = async (params: {
     throw new Error(`Daily assistant limit (${dailyLimit} messages) reached. Try again tomorrow.`);
   }
 
-  // Load or create conversation
   let convo = params.conversationId
     ? await prisma.agentConversation.findUnique({
         where: { id: params.conversationId },
@@ -359,6 +449,7 @@ export const runAgentChat = async (params: {
 
   let listings: AgentListingCard[] = [];
   let rideOptions: Awaited<ReturnType<typeof estimateAllVehicleOptions>> = [];
+  let rideContext: AgentRideContext | null = null;
   let pendingAction: AgentPendingAction | null = null;
   let reply = '';
   let mode: 'gemini' | 'smart-fallback' = 'smart-fallback';
@@ -370,7 +461,8 @@ export const runAgentChat = async (params: {
         `You are "Ask Nyumba", the bilingual (English & Swahili) booking and transport assistant for NyumbaLink Tanzania (pilot city: Arusha). ` +
         `User location hint: ${params.cityHint ?? 'Arusha'} (${params.userLat ?? -3.3869}, ${params.userLng ?? 36.683}). ` +
         `Always reply in the user's language (Swahili or English). ` +
-        `Use tools to search real listings and real NyumbaRide fares. Never invent prices or listings. ` +
+        `Always provide complete, accurate information returned by your tools: exact price in TZS & USD, price unit (per night / month / sale), address, rating, bedrooms/amenities, and for rides: exact pickup, dropoff, distance (km), ETA (min), and fare in TZS & USD. ` +
+        `Never invent prices, addresses, or driver locations. ` +
         `Never book or request a ride without first calling prepareBooking or prepareRide so the user sees a confirmation button.`;
 
       const contents: Array<Record<string, unknown>> = [
@@ -427,6 +519,39 @@ export const runAgentChat = async (params: {
           });
           listings = resSearch.listings;
           toolResult = resSearch;
+        } else if (fnCall.name === 'getListingDetails') {
+          const l = await prisma.listing.findUnique({
+            where: { id: args.listingId },
+            include: {
+              photos: { orderBy: { order: 'asc' }, take: 3 },
+              owner: { select: { name: true, idVerificationStatus: true } },
+            },
+          });
+          toolResult = l
+            ? {
+                ...l,
+                price: Number(l.price),
+              }
+            : { error: 'Listing not found' };
+        } else if (fnCall.name === 'checkAvailability') {
+          const checkIn = args.checkIn ? new Date(args.checkIn) : new Date();
+          const checkOut = args.checkOut
+            ? new Date(args.checkOut)
+            : new Date(checkIn.getTime() + 86400000);
+          const overlap = await prisma.booking.count({
+            where: {
+              listingId: args.listingId,
+              status: { in: ['PENDING', 'CONFIRMED', 'PAID'] },
+              checkIn: { lt: checkOut },
+              checkOut: { gt: checkIn },
+            },
+          });
+          toolResult = {
+            available: overlap === 0,
+            overlappingBookings: overlap,
+            checkIn: checkIn.toISOString().slice(0, 10),
+            checkOut: checkOut.toISOString().slice(0, 10),
+          };
         } else if (fnCall.name === 'getVehicleOptions') {
           const resRide = await runToolVehicleOptions({
             pickupQuery: args.pickupQuery,
@@ -436,6 +561,7 @@ export const runAgentChat = async (params: {
             userLng: params.userLng,
           });
           rideOptions = resRide.options;
+          rideContext = { city: resRide.city, pickup: resRide.pickup, dropoff: resRide.dropoff };
           toolResult = resRide;
         } else if (fnCall.name === 'prepareBooking') {
           const l = await prisma.listing.findUnique({ where: { id: args.listingId } });
@@ -466,6 +592,7 @@ export const runAgentChat = async (params: {
             userLng: params.userLng,
           });
           rideOptions = resRide.options;
+          rideContext = { city: resRide.city, pickup: resRide.pickup, dropoff: resRide.dropoff };
           const chosen =
             resRide.options.find((o) => o.slug === args.vehicleSlug) ?? resRide.options[1] ?? resRide.options[0];
           if (chosen) {
@@ -474,6 +601,7 @@ export const runAgentChat = async (params: {
               summary: `Request ${chosen.name} from ${resRide.pickup.address} to ${resRide.dropoff.address} (~${chosen.estimatedFareTzs.toLocaleString()} TZS / $${chosen.estimatedFareUsd})`,
               payload: {
                 vehicleTypeId: chosen.vehicleTypeId,
+                vehicleName: chosen.name,
                 city: resRide.city,
                 pickupAddress: resRide.pickup.address,
                 pickupLat: resRide.pickup.lat,
@@ -486,6 +614,29 @@ export const runAgentChat = async (params: {
               },
             };
             toolResult = pendingAction;
+          }
+        } else if (fnCall.name === 'getRideStatus') {
+          if (!params.userId) {
+            toolResult = { error: 'User must be logged in to check ride status.' };
+          } else {
+            const ride = await prisma.ride.findFirst({
+              where: args.rideId ? { id: args.rideId, riderId: params.userId } : { riderId: params.userId },
+              orderBy: { requestedAt: 'desc' },
+              include: {
+                vehicleType: true,
+                vehicle: true,
+                driverUser: {
+                  select: {
+                    name: true,
+                    phone: true,
+                    driverProfile: { select: { currentLat: true, currentLng: true, ratingAvg: true } },
+                  },
+                },
+              },
+            });
+            toolResult = ride
+              ? { ...ride, estimatedFare: Number(ride.estimatedFare) }
+              : { error: 'No rides found' };
           }
         } else if (fnCall.name === 'convertCurrency') {
           const rate = await getTzsPerUsd();
@@ -514,7 +665,6 @@ export const runAgentChat = async (params: {
     }
   }
 
-  // Fallback when GEMINI_API_KEY is missing or request failed
   if (!reply) {
     mode = 'smart-fallback';
     const intent = parseFallbackIntent(params.message);
@@ -522,15 +672,18 @@ export const runAgentChat = async (params: {
 
     if (intent.wantsRide) {
       const rideRes = await runToolVehicleOptions({
-        dropoffQuery: params.message,
+        pickupQuery: intent.isAirportPickup ? 'Kilimanjaro Airport' : undefined,
+        dropoffQuery: intent.isAirportPickup ? 'Arusha Clock Tower' : params.message,
         city,
         userLat: params.userLat,
         userLng: params.userLng,
       });
       rideOptions = rideRes.options;
+      rideContext = { city: rideRes.city, pickup: rideRes.pickup, dropoff: rideRes.dropoff };
+
       reply = intent.isSwahili
-        ? `Hapa kuna machaguo ya usafiri wa NyumbaRide (${city}) kuelekea ${rideRes.dropoff.address}. Chagua gari, bajaji au boda unayotaka kuomba:`
-        : `Here are NyumbaRide transport options in ${city} to ${rideRes.dropoff.address}. Tap any ride below to request it:`;
+        ? `Hapa kuna machaguo sahihi ya NyumbaRide (${city}) kutoka ${rideRes.pickup.address} kwenda ${rideRes.dropoff.address}. Chagua usafiri hapa chini kuomba moja kwa moja:`
+        : `Here are NyumbaRide options in ${city} from ${rideRes.pickup.address} to ${rideRes.dropoff.address}. Tap "Request" on any vehicle below to book immediately and track your driver live:`;
     } else {
       const searchRes = await runToolSearchListings({
         budget: intent.budget,
@@ -552,8 +705,8 @@ export const runAgentChat = async (params: {
           : `Nothing matched strictly under ${searchRes.budgetTzs.toLocaleString()} TZS, so here are the most affordable options near ${city}:`;
       } else {
         reply = intent.isSwahili
-          ? `Nimepata chaguo ${listings.length} nzuri ${searchRes.budgetTzs ? `ndani ya bajeti yako (${searchRes.budgetTzs.toLocaleString()} TZS) ` : ''}karibu na ${city}:`
-          : `I found ${listings.length} great options ${searchRes.budgetTzs ? `within your budget (${searchRes.budgetTzs.toLocaleString()} TZS) ` : ''}near ${city}:`;
+          ? `Nimepata chaguo ${listings.length} sahihi ${searchRes.budgetTzs ? `ndani ya bajeti yako (${searchRes.budgetTzs.toLocaleString()} TZS) ` : ''}karibu na ${city} (unaweza pia kuomba usafiri baada ya kuchagua):`
+          : `I found ${listings.length} matching options ${searchRes.budgetTzs ? `within your budget (${searchRes.budgetTzs.toLocaleString()} TZS) ` : ''}near ${city}:`;
       }
     }
   }
@@ -576,6 +729,7 @@ export const runAgentChat = async (params: {
     reply,
     listings,
     rideOptions,
+    rideContext,
     pendingAction,
     mode,
   };

@@ -9,6 +9,7 @@ import {
   registerSocket,
   unregisterSocket,
 } from '../utils/ioRegistry';
+import { checkDriverArrivalProximity } from '../services/rideNotificationService';
 
 interface SocketUser {
   id: string;
@@ -132,6 +133,7 @@ export const attachSocketServer = (httpServer: HTTPServer): IOServer => {
               updatedAt: new Date().toISOString(),
             });
           }
+          await checkDriverArrivalProximity(userId, payload.lat, payload.lng);
         } catch {
           // ignore transient GPS update errors
         }

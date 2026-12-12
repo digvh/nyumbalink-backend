@@ -135,7 +135,28 @@ export const confirmAgentAction = async (req: Request, res: Response): Promise<v
           create: { status: 'SEARCHING', note: 'Requested via Ask Nyumba' },
         },
       },
-      include: { vehicleType: true },
+      include: {
+        vehicleType: true,
+        vehicle: true,
+        driverUser: {
+          select: {
+            id: true,
+            name: true,
+            phone: true,
+            avatarUrl: true,
+            driverProfile: {
+              select: {
+                id: true,
+                fullName: true,
+                ratingAvg: true,
+                totalRides: true,
+                currentLat: true,
+                currentLng: true,
+              },
+            },
+          },
+        },
+      },
     });
 
     const onlineDrivers = await prisma.driver.findMany({

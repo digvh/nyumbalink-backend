@@ -11,6 +11,7 @@ import {
   initiateProviderCollection,
 } from '../services/payments/paymentGateway';
 import { haversineMeters } from '../services/routingService';
+import { notifyRiderRideUpdate } from '../services/rideNotificationService';
 import { getIO } from '../utils/ioRegistry';
 
 const serializeRide = (r: any) => ({
@@ -341,7 +342,24 @@ export const acceptRide = async (req: Request, res: Response): Promise<void> => 
     include: {
       vehicleType: true,
       vehicle: true,
-      driverUser: { select: { id: true, name: true, phone: true, avatarUrl: true } },
+      driverUser: {
+        select: {
+          id: true,
+          name: true,
+          phone: true,
+          avatarUrl: true,
+          driverProfile: {
+            select: {
+              id: true,
+              fullName: true,
+              ratingAvg: true,
+              totalRides: true,
+              currentLat: true,
+              currentLng: true,
+            },
+          },
+        },
+      },
     },
   });
 
@@ -351,6 +369,14 @@ export const acceptRide = async (req: Request, res: Response): Promise<void> => 
       ride: serializeRide(updated),
     });
   }
+
+  await notifyRiderRideUpdate({
+    rideId: ride.id,
+    riderId: ride.riderId,
+    status: 'ACCEPTED',
+    title: 'Driver accepted your ride!',
+    message: `${driver.fullName} (${vehicle.makeModel} • ${vehicle.plateNumber}) is heading to ${ride.pickupAddress}.`,
+  });
 
   res.json({ success: true, message: 'Ride accepted', data: { ride: serializeRide(updated) } });
 };
@@ -458,13 +484,64 @@ export const updateRideStatus = async (req: Request, res: Response): Promise<voi
       ...(status === 'IN_PROGRESS' && { startedAt: new Date() }),
       events: { create: { status } },
     },
-    include: { vehicleType: true, vehicle: true },
+    include: {
+      vehicleType: true,
+      vehicle: true,
+      driverUser: {
+        select: {
+          id: true,
+          name: true,
+          phone: true,
+          avatarUrl: true,
+          driverProfile: {
+            select: {
+              id: true,
+              fullName: true,
+              ratingAvg: true,
+              totalRides: true,
+              currentLat: true,
+              currentLng: true,
+            },
+          },
+        },
+      },
+    },
   });
 
   getIO()
     ?.to(`user:${ride.riderId}`)
     .to(`ride:${ride.id}`)
     .emit('ride:status', { ride: serializeRide(updated) });
+
+  if (status === 'ARRIVED') {
+    const plate = updated.vehicle
+      ? ` (${updated.vehicle.makeModel} • ${updated.vehicle.plateNumber})`
+      : '';
+    await notifyRiderRideUpdate({
+      rideId: ride.id,
+      riderId: ride.riderId,
+      status: 'ARRIVED',
+      title: 'Your driver has arrived!',
+      message: `${updated.driverUser?.name ?? 'Your driver'}${plate} is at ${ride.pickupAddress}. Share Start PIN: ${ride.startPin}`,
+      extraPayload: { startPin: ride.startPin },
+    });
+  } else if (status === 'DRIVER_ARRIVING') {
+    await notifyRiderRideUpdate({
+      rideId: ride.id,
+      riderId: ride.riderId,
+      status: 'DRIVER_ARRIVING',
+      title: 'Driver is on the way',
+      message: `${updated.driverUser?.name ?? 'Your driver'} is heading to ${ride.pickupAddress}.`,
+    });
+  } else if (status === 'IN_PROGRESS') {
+    await notifyRiderRideUpdate({
+      rideId: ride.id,
+      riderId: ride.riderId,
+      status: 'IN_PROGRESS',
+      title: 'Trip started',
+      message: `Heading to ${ride.dropoffAddress}. Have a safe ride!`,
+    });
+  }
 
   res.json({ success: true, data: { ride: serializeRide(updated) } });
 };

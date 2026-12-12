@@ -2,7 +2,7 @@ import { Request, Response } from 'express';
 import { prisma } from '../config/database';
 import { AppError } from '../middleware/errorHandler';
 import { ensurePlatformDefaults } from '../config/seedPlatformDefaults';
-import { getIO } from '../utils/ioRegistry';
+import { checkDriverArrivalProximity } from '../services/rideNotificationService';
 
 export const applyAsDriver = async (req: Request, res: Response): Promise<void> => {
   if (!req.user) throw new AppError('Authentication required', 401);
@@ -185,23 +185,9 @@ export const updateDriverStatus = async (req: Request, res: Response): Promise<v
     },
   });
 
-  // Broadcast live location to any active ride room for this driver
+  // Broadcast live location & auto-check arrival proximity
   if (lat !== undefined && lng !== undefined) {
-    const activeRide = await prisma.ride.findFirst({
-      where: {
-        driverId: req.user.id,
-        status: { in: ['ACCEPTED', 'DRIVER_ARRIVING', 'ARRIVED', 'IN_PROGRESS'] },
-      },
-      select: { id: true },
-    });
-    if (activeRide) {
-      getIO()?.to(`ride:${activeRide.id}`).emit('ride:driver_location', {
-        rideId: activeRide.id,
-        lat,
-        lng,
-        updatedAt: new Date().toISOString(),
-      });
-    }
+    await checkDriverArrivalProximity(req.user.id, lat, lng);
   }
 
   res.json({ success: true, data: { driver: updated } });
