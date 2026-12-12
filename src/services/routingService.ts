@@ -118,6 +118,20 @@ const KNOWN_TANZANIA_PLACES: Array<{
     city: 'Arusha',
   },
   {
+    keywords: ['sekei', 'sekai'],
+    name: 'Sekei, Arusha',
+    lat: -3.3636,
+    lng: 36.6953,
+    city: 'Arusha',
+  },
+  {
+    keywords: ['mount meru hotel', 'mt meru hotel'],
+    name: 'Mount Meru Hotel, Sekei, Arusha',
+    lat: -3.3642,
+    lng: 36.6976,
+    city: 'Arusha',
+  },
+  {
     keywords: ['clock tower', 'arusha center', 'arusha centre', 'arusha'],
     name: 'Arusha Clock Tower, City Centre',
     lat: -3.3694,
