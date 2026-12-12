@@ -139,9 +139,83 @@ const KNOWN_TANZANIA_PLACES: Array<{
   },
 ];
 
+export const reverseGeocodeCoords = async (
+  lat: number,
+  lng: number
+): Promise<{
+  displayName: string;
+  region?: string;
+  city?: string;
+  address?: string;
+}> => {
+  // Check closest known Tanzania hub within 12km
+  let closestHub: { name: string; city: string; dist: number } | null = null;
+  for (const place of KNOWN_TANZANIA_PLACES) {
+    const d = haversineMeters(lat, lng, place.lat, place.lng);
+    if (d <= 12000 && (!closestHub || d < closestHub.dist)) {
+      closestHub = { name: place.name, city: place.city, dist: d };
+    }
+  }
+
+  try {
+    const res = await fetch(
+      `https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}&zoom=16&addressdetails=1`,
+      {
+        headers: { 'User-Agent': 'NyumbaLink-Tanzania/1.0' },
+        signal: AbortSignal.timeout(4500),
+      }
+    );
+    if (res.ok) {
+      const json = (await res.json()) as {
+        display_name?: string;
+        address?: {
+          road?: string;
+          suburb?: string;
+          neighbourhood?: string;
+          village?: string;
+          town?: string;
+          city?: string;
+          county?: string;
+          state?: string;
+          region?: string;
+        };
+      };
+      const addr = json.address ?? {};
+      const city =
+        addr.suburb ||
+        addr.village ||
+        addr.town ||
+        addr.neighbourhood ||
+        addr.city ||
+        closestHub?.city;
+      const region =
+        addr.state ||
+        addr.region ||
+        addr.city ||
+        closestHub?.city;
+      const streetParts = [addr.road, addr.neighbourhood, addr.suburb].filter(Boolean);
+      return {
+        displayName: json.display_name || closestHub?.name || `${lat.toFixed(4)}, ${lng.toFixed(4)}`,
+        region: region?.replace(/\s+Region$/i, ''),
+        city,
+        address: streetParts.length > 0 ? streetParts.join(', ') : json.display_name,
+      };
+    }
+  } catch {
+    // fallback below
+  }
+
+  return {
+    displayName: closestHub?.name ?? `${lat.toFixed(5)}, ${lng.toFixed(5)}`,
+    region: closestHub?.city,
+    city: closestHub?.city,
+    address: closestHub?.name,
+  };
+};
+
 export const geocodePlace = async (
   query: string,
-  cityHint = 'Arusha'
+  cityHint = 'Tanzania'
 ): Promise<{ name: string; lat: number; lng: number } | null> => {
   const lower = query.toLowerCase();
   const known = KNOWN_TANZANIA_PLACES.find((p) =>
@@ -152,9 +226,11 @@ export const geocodePlace = async (
   }
 
   try {
-    const q = encodeURIComponent(`${query}, ${cityHint}, Tanzania`);
+    const q = encodeURIComponent(
+      lower.includes('tanzania') ? query : `${query}${cityHint && cityHint !== 'Tanzania' ? `, ${cityHint}` : ''}, Tanzania`
+    );
     const res = await fetch(
-      `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${q}`,
+      `https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=tz&q=${q}`,
       {
         headers: { 'User-Agent': 'NyumbaLink-Tanzania/1.0' },
         signal: AbortSignal.timeout(4500),

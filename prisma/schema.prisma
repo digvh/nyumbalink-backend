@@ -153,6 +153,8 @@ model User {
   ridesAsDriver    Ride[]         @relation("DriverRides")
   agentConvos      AgentConversation[]
   auditLogs        AuditLog[]
+  ownerAgentConfig OwnerAgentConfig?
+  socialPosts      SocialPostSchedule[]
 
   @@index([phone])
   @@index([email])
@@ -202,6 +204,7 @@ model Listing {
   photos   ListingPhoto[]
   units    BuildingUnit[]
   bookings Booking[]
+  socialPosts SocialPostSchedule[]
   reviews  Review[]
   messages Message[]
   reports  Report[]
@@ -703,4 +706,44 @@ model AgentUsage {
   messageCount Int    @default(0)
 
   @@unique([userKey, dateKey])
+}
+
+// ------------------------------------------------------------------
+// Owner AI Co-Pilot & Social Media Auto-Poster
+// ------------------------------------------------------------------
+
+model OwnerAgentConfig {
+  id                      String   @id @default(cuid())
+  ownerId                 String   @unique
+  autoReplyEnabled        Boolean  @default(false)
+  channels                String[] @default(["IN_APP", "WHATSAPP"])
+  languageMode            String   @default("BILINGUAL")
+  customInstructions      String?
+  autoRemindMissingPhotos Boolean  @default(true)
+  updatedAt               DateTime @updatedAt
+
+  owner User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+}
+
+model SocialPostSchedule {
+  id             String    @id @default(cuid())
+  ownerId        String
+  listingId      String
+  frequency      String    @default("ONCE_WEEKLY")
+  platforms      String[]  @default(["WHATSAPP", "INSTAGRAM", "FACEBOOK"])
+  captionEn      String
+  captionSw      String
+  posterImageUrl String?
+  isActive       Boolean   @default(true)
+  nextRunAt      DateTime
+  lastPostedAt   DateTime?
+  postsCount     Int       @default(0)
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  owner   User    @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  listing Listing @relation(fields: [listingId], references: [id], onDelete: Cascade)
+
+  @@index([ownerId])
+  @@index([listingId])
 }

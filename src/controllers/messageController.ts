@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '../config/database';
 import { AppError } from '../middleware/errorHandler';
 import { getIO, isUserOnline } from '../utils/ioRegistry';
+import { maybeAutoReplyOwnerMessage } from '../services/ownerAgentService';
 import type { SendMessageInput } from '../validators/messageValidators';
 
 // ------------------------------------------------------------------
@@ -65,6 +66,14 @@ export const sendMessage = async (req: Request, res: Response): Promise<void> =>
       },
     })
     .catch(() => undefined);
+
+  // Trigger Owner AI Co-Pilot auto-reply if owner enabled IN_APP channel
+  void maybeAutoReplyOwnerMessage({
+    senderId: req.user.id,
+    receiverId,
+    listingId,
+    content,
+  });
 
   res.status(201).json({
     success: true,

@@ -15,6 +15,7 @@ import { superAdminRouter } from './superAdminRoutes';
 import { driverRouter } from './driverRoutes';
 import { rideRouter } from './rideRoutes';
 import { agentRouter } from './agentRoutes';
+import { ownerAgentRouter } from './ownerAgentRoutes';
 
 export const apiRouter = Router();
 
@@ -33,3 +34,4 @@ apiRouter.use('/super-admin', superAdminRouter);
 apiRouter.use('/drivers', driverRouter);
 apiRouter.use('/rides', rideRouter);
 apiRouter.use('/agent', agentRouter);
+apiRouter.use('/owner-agent', ownerAgentRouter);

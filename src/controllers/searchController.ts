@@ -3,6 +3,7 @@ import { Prisma, ListingCategory, Currency } from '@prisma/client';
 import { prisma } from '../config/database';
 import { AppError } from '../middleware/errorHandler';
 import { searchQuerySchema, nearbyQuerySchema } from '../validators/searchValidators';
+import { geocodePlace, reverseGeocodeCoords } from '../services/routingService';
 
 // ------------------------------------------------------------------
 // Haversine SQL helper
@@ -344,6 +345,59 @@ export const categoryStats = async (_req: Request, res: Response): Promise<void>
         category: c,
         count: countMap.get(c) ?? 0,
       })),
+    },
+  });
+};
+
+// ------------------------------------------------------------------
+// GET /api/search/geocode?q=...&city=...
+// ------------------------------------------------------------------
+export const geocodeLocation = async (req: Request, res: Response): Promise<void> => {
+  const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  const city = typeof req.query.city === 'string' ? req.query.city.trim() : 'Tanzania';
+
+  if (!q || q.length < 2) {
+    throw new AppError('Location query q (at least 2 characters) is required', 400);
+  }
+
+  const found = await geocodePlace(q, city);
+  if (!found) {
+    throw new AppError('Could not locate that place in Tanzania. Try adding the city or clicking on the map.', 404);
+  }
+
+  const reverse = await reverseGeocodeCoords(found.lat, found.lng);
+
+  res.json({
+    success: true,
+    data: {
+      lat: found.lat,
+      lng: found.lng,
+      displayName: found.name,
+      region: reverse.region,
+      city: reverse.city ?? (city !== 'Tanzania' ? city : undefined),
+      address: reverse.address ?? found.name,
+    },
+  });
+};
+
+// ------------------------------------------------------------------
+// GET /api/search/reverse-geocode?lat=...&lng=...
+// ------------------------------------------------------------------
+export const reverseGeocodeLocation = async (req: Request, res: Response): Promise<void> => {
+  const lat = Number(req.query.lat);
+  const lng = Number(req.query.lng);
+
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+    throw new AppError('Valid lat and lng query parameters are required', 400);
+  }
+
+  const info = await reverseGeocodeCoords(lat, lng);
+  res.json({
+    success: true,
+    data: {
+      lat,
+      lng,
+      ...info,
     },
   });
 };
