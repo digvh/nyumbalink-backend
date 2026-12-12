@@ -11,6 +11,10 @@ import { reviewRouter } from './reviewRoutes';
 import { notificationRouter } from './notificationRoutes';
 import { messageRouter } from './messageRoutes';
 import { adminRouter } from './adminRoutes';
+import { superAdminRouter } from './superAdminRoutes';
+import { driverRouter } from './driverRoutes';
+import { rideRouter } from './rideRoutes';
+import { agentRouter } from './agentRoutes';
 
 export const apiRouter = Router();
 
@@ -25,3 +29,7 @@ apiRouter.use('/reviews', reviewRouter);
 apiRouter.use('/notifications', notificationRouter);
 apiRouter.use('/messages', messageRouter);
 apiRouter.use('/admin', adminRouter);
+apiRouter.use('/super-admin', superAdminRouter);
+apiRouter.use('/drivers', driverRouter);
+apiRouter.use('/rides', rideRouter);
+apiRouter.use('/agent', agentRouter);

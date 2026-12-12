@@ -69,6 +69,21 @@ export const config = {
       `http://localhost:${port}/api/auth/google/callback`,
     sessionSecret: optional('SESSION_SECRET') ?? 'dev-session-secret-change-me',
   },
+
+  gemini: {
+    apiKey: optional('GEMINI_API_KEY'),
+    model: process.env.GEMINI_MODEL ?? 'gemini-2.5-flash',
+  },
+
+  azampay: {
+    appName: optional('AZAMPAY_APP_NAME'),
+    clientId: optional('AZAMPAY_CLIENT_ID'),
+    clientSecret: optional('AZAMPAY_CLIENT_SECRET'),
+  },
+
+  routing: {
+    orsApiKey: optional('ORS_API_KEY'),
+  },
 } as const;
 
 /**
@@ -86,6 +101,12 @@ export const serviceStatus = {
       config.mpesa.shortcode &&
       config.mpesa.passkey
   ),
+  azampay: Boolean(
+    config.azampay.appName &&
+      config.azampay.clientId &&
+      config.azampay.clientSecret
+  ),
+  gemini: Boolean(config.gemini.apiKey),
   sms: Boolean(config.africastalking.username && config.africastalking.apiKey),
   google: Boolean(config.google.clientId && config.google.clientSecret),
 } as const;

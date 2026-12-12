@@ -100,6 +100,44 @@ export const attachSocketServer = (httpServer: HTTPServer): IOServer => {
       });
     });
 
+    // --- NyumbaRide live tracking rooms & driver GPS pings ---
+    socket.on('ride:join', (payload: { rideId?: string }) => {
+      if (!payload?.rideId) return;
+      socket.join(`ride:${payload.rideId}`);
+    });
+
+    socket.on('ride:leave', (payload: { rideId?: string }) => {
+      if (!payload?.rideId) return;
+      socket.leave(`ride:${payload.rideId}`);
+    });
+
+    socket.on(
+      'driver:location',
+      async (payload: { lat?: number; lng?: number; rideId?: string }) => {
+        if (typeof payload?.lat !== 'number' || typeof payload?.lng !== 'number') return;
+        try {
+          await prisma.driver.updateMany({
+            where: { userId, status: 'VERIFIED' },
+            data: {
+              currentLat: payload.lat,
+              currentLng: payload.lng,
+              lastLocationAt: new Date(),
+            },
+          });
+          if (payload.rideId) {
+            io.to(`ride:${payload.rideId}`).emit('ride:driver_location', {
+              rideId: payload.rideId,
+              lat: payload.lat,
+              lng: payload.lng,
+              updatedAt: new Date().toISOString(),
+            });
+          }
+        } catch {
+          // ignore transient GPS update errors
+        }
+      }
+    );
+
     socket.on('disconnect', (reason) => {
       logger.info(
         `🔌 Socket disconnected: user=${userId} socket=${socket.id} reason=${reason}`

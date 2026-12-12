@@ -15,6 +15,7 @@ enum Role {
   GUEST
   OWNER
   ADMIN
+  SUPER_ADMIN
 }
 
 enum VerificationStatus {
@@ -51,6 +52,47 @@ enum PaymentProvider {
   TIGO_PESA
   AIRTEL_MONEY
   CARD
+  AZAMPAY
+  CASH
+}
+
+enum CommissionTarget {
+  RIDE
+  BOOKING
+}
+
+enum DriverStatus {
+  PENDING
+  VERIFIED
+  REJECTED
+  SUSPENDED
+}
+
+enum RideStatus {
+  REQUESTED
+  SEARCHING
+  ACCEPTED
+  DRIVER_ARRIVING
+  ARRIVED
+  IN_PROGRESS
+  COMPLETED
+  PAID
+  CANCELLED
+}
+
+enum WalletTxType {
+  RIDE_EARNING
+  CASH_COMMISSION_DEBT
+  DEBT_SETTLEMENT
+  PAYOUT
+  ADJUSTMENT
+}
+
+enum PayoutStatus {
+  PENDING
+  APPROVED
+  PAID
+  REJECTED
 }
 
 enum PaymentStatus {
@@ -100,6 +142,11 @@ model User {
   receivedMessages Message[]      @relation("ReceivedMessages")
   reports          Report[]       @relation("ReporterReports")
   ownerRequest     OwnerRequest?
+  driverProfile    Driver?
+  ridesAsRider     Ride[]         @relation("RiderRides")
+  ridesAsDriver    Ride[]         @relation("DriverRides")
+  agentConvos      AgentConversation[]
+  auditLogs        AuditLog[]
 
   @@index([phone])
   @@index([email])
@@ -307,4 +354,313 @@ model OwnerRequest {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([status])
+}
+
+// ------------------------------------------------------------------
+// Super Admin, Pricing, Payments & Audit
+// ------------------------------------------------------------------
+
+model PlatformSetting {
+  key       String   @id
+  value     Json
+  updatedBy String?
+  updatedAt DateTime @updatedAt
+}
+
+model VehicleType {
+  id          String   @id @default(cuid())
+  slug        String   @unique
+  name        String
+  description String?
+  icon        String   @default("car")
+  capacity    Int      @default(4)
+  isActive    Boolean  @default(true)
+  sortOrder   Int      @default(0)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  fareConfigs     FareConfig[]
+  commissionRules CommissionRule[]
+  vehicles        Vehicle[]
+  rides           Ride[]
+}
+
+model FareConfig {
+  id                String   @id @default(cuid())
+  vehicleTypeId     String
+  city              String
+  baseFare          Decimal  @db.Decimal(12, 2)
+  perKm             Decimal  @db.Decimal(12, 2)
+  perMin            Decimal  @db.Decimal(12, 2)
+  minFare           Decimal  @db.Decimal(12, 2)
+  bookingFee        Decimal  @default(0) @db.Decimal(12, 2)
+  nightSurchargePct Float    @default(0)
+  cancellationFee   Decimal  @default(0) @db.Decimal(12, 2)
+  fixedUsdPrice     Decimal? @db.Decimal(12, 2)
+  isActive          Boolean  @default(true)
+  updatedAt         DateTime @updatedAt
+
+  vehicleType VehicleType @relation(fields: [vehicleTypeId], references: [id], onDelete: Cascade)
+
+  @@unique([vehicleTypeId, city])
+  @@index([city])
+}
+
+model CommissionRule {
+  id            String           @id @default(cuid())
+  target        CommissionTarget
+  city          String?
+  vehicleTypeId String?
+  driverId      String?
+  ratePercent   Float
+  isActive      Boolean          @default(true)
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+
+  vehicleType VehicleType? @relation(fields: [vehicleTypeId], references: [id], onDelete: SetNull)
+  driver      Driver?      @relation(fields: [driverId], references: [id], onDelete: SetNull)
+
+  @@index([target, isActive])
+}
+
+model PaymentProviderConfig {
+  id               String          @id @default(cuid())
+  provider         PaymentProvider @unique
+  displayName      String
+  isEnabled        Boolean         @default(true)
+  isDefault        Boolean         @default(false)
+  mode             String          @default("sandbox")
+  supportedMethods String[]        @default([])
+  sortOrder        Int             @default(0)
+  updatedAt        DateTime        @updatedAt
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  actorId   String
+  action    String
+  entity    String
+  entityId  String?
+  oldValue  Json?
+  newValue  Json?
+  createdAt DateTime @default(now())
+
+  actor User @relation(fields: [actorId], references: [id], onDelete: Cascade)
+
+  @@index([actorId])
+  @@index([entity])
+  @@index([createdAt])
+}
+
+// ------------------------------------------------------------------
+// NyumbaRide: Drivers, Vehicles, Rides & Wallets
+// ------------------------------------------------------------------
+
+model Driver {
+  id              String       @id @default(cuid())
+  userId          String       @unique
+  fullName        String
+  phone           String
+  city            String       @default("Arusha")
+  licenseNumber   String
+  latraPermit     String?
+  licenseDocUrl   String?
+  insuranceDocUrl String?
+  selfieUrl       String?
+  status          DriverStatus @default(PENDING)
+  adminNote       String?
+  isOnline        Boolean      @default(false)
+  currentLat      Float?
+  currentLng      Float?
+  lastLocationAt  DateTime?
+  ratingAvg       Float        @default(5.0)
+  totalRides      Int          @default(0)
+  activeVehicleId String?
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+
+  user            User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  vehicles        Vehicle[]
+  wallet          Wallet?
+  payoutRequests  PayoutRequest[]
+  commissionRules CommissionRule[]
+
+  @@index([status, isOnline, city])
+}
+
+model Vehicle {
+  id            String   @id @default(cuid())
+  driverId      String
+  vehicleTypeId String
+  makeModel     String
+  plateNumber   String   @unique
+  color         String
+  photoUrl      String?
+  isApproved    Boolean  @default(false)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  driver      Driver      @relation(fields: [driverId], references: [id], onDelete: Cascade)
+  vehicleType VehicleType @relation(fields: [vehicleTypeId], references: [id])
+  rides       Ride[]
+
+  @@index([driverId])
+  @@index([vehicleTypeId])
+}
+
+model Ride {
+  id               String          @id @default(cuid())
+  riderId          String
+  driverId         String?
+  vehicleTypeId    String
+  vehicleId        String?
+  city             String          @default("Arusha")
+  pickupAddress    String
+  pickupLat        Float
+  pickupLng        Float
+  dropoffAddress   String
+  dropoffLat       Float
+  dropoffLng       Float
+  distanceMeters   Int
+  durationSeconds  Int
+  estimatedFare    Decimal         @db.Decimal(12, 2)
+  finalFare        Decimal?        @db.Decimal(12, 2)
+  currency         Currency        @default(TZS)
+  commissionRate   Float           @default(15)
+  commissionAmount Decimal?        @db.Decimal(12, 2)
+  driverEarning    Decimal?        @db.Decimal(12, 2)
+  paymentProvider  PaymentProvider @default(CASH)
+  paymentStatus    PaymentStatus   @default(PENDING)
+  providerRef      String?
+  status           RideStatus      @default(REQUESTED)
+  startPin         String
+  scheduledFor     DateTime?
+  flightNumber     String?
+  notes            String?
+  cancelReason     String?
+  requestedAt      DateTime        @default(now())
+  acceptedAt       DateTime?
+  startedAt        DateTime?
+  completedAt      DateTime?
+  updatedAt        DateTime        @updatedAt
+
+  rider       User         @relation("RiderRides", fields: [riderId], references: [id], onDelete: Cascade)
+  driverUser  User?        @relation("DriverRides", fields: [driverId], references: [id], onDelete: SetNull)
+  vehicleType VehicleType  @relation(fields: [vehicleTypeId], references: [id])
+  vehicle     Vehicle?     @relation(fields: [vehicleId], references: [id], onDelete: SetNull)
+  events      RideEvent[]
+  rating      RideRating?
+
+  @@index([riderId, status])
+  @@index([driverId, status])
+  @@index([city, status])
+}
+
+model RideEvent {
+  id        String     @id @default(cuid())
+  rideId    String
+  status    RideStatus
+  note      String?
+  createdAt DateTime   @default(now())
+
+  ride Ride @relation(fields: [rideId], references: [id], onDelete: Cascade)
+
+  @@index([rideId])
+}
+
+model RideRating {
+  id            String   @id @default(cuid())
+  rideId        String   @unique
+  riderId       String
+  driverId      String
+  riderToDriver Int?
+  driverToRider Int?
+  comment       String?
+  createdAt     DateTime @default(now())
+
+  ride Ride @relation(fields: [rideId], references: [id], onDelete: Cascade)
+}
+
+model Wallet {
+  id          String   @id @default(cuid())
+  driverId    String   @unique
+  balance     Decimal  @default(0) @db.Decimal(12, 2)
+  debtBalance Decimal  @default(0) @db.Decimal(12, 2)
+  currency    Currency @default(TZS)
+  updatedAt   DateTime @updatedAt
+
+  driver       Driver              @relation(fields: [driverId], references: [id], onDelete: Cascade)
+  transactions WalletTransaction[]
+}
+
+model WalletTransaction {
+  id          String       @id @default(cuid())
+  walletId    String
+  rideId      String?
+  type        WalletTxType
+  amount      Decimal      @db.Decimal(12, 2)
+  description String
+  createdAt   DateTime     @default(now())
+
+  wallet Wallet @relation(fields: [walletId], references: [id], onDelete: Cascade)
+
+  @@index([walletId, createdAt])
+}
+
+model PayoutRequest {
+  id          String       @id @default(cuid())
+  driverId    String
+  amount      Decimal      @db.Decimal(12, 2)
+  phoneNumber String
+  status      PayoutStatus @default(PENDING)
+  reviewedBy  String?
+  note        String?
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+
+  driver Driver @relation(fields: [driverId], references: [id], onDelete: Cascade)
+
+  @@index([driverId, status])
+}
+
+// ------------------------------------------------------------------
+// Gemini AI Booking & Ride Agent
+// ------------------------------------------------------------------
+
+model AgentConversation {
+  id             String   @id @default(cuid())
+  userId         String?
+  guestSessionId String?
+  title          String   @default("Ask Nyumba")
+  language       String   @default("en")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  user     User?          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messages AgentMessage[]
+
+  @@index([userId])
+  @@index([guestSessionId])
+}
+
+model AgentMessage {
+  id             String   @id @default(cuid())
+  conversationId String
+  role           String
+  content        String
+  metadata       Json?
+  createdAt      DateTime @default(now())
+
+  conversation AgentConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+}
+
+model AgentUsage {
+  id           String @id @default(cuid())
+  userKey      String
+  dateKey      String
+  messageCount Int    @default(0)
+
+  @@unique([userKey, dateKey])
 }

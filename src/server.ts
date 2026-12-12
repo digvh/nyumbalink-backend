@@ -2,12 +2,14 @@ import http from 'http';
 import { createApp } from './app';
 import { config } from './config';
 import { connectDatabase, disconnectDatabase } from './config/database';
+import { ensurePlatformDefaults } from './config/seedPlatformDefaults';
 import { attachSocketServer } from './config/socket';
 import { logger } from './utils/logger';
 
 const startServer = async (): Promise<void> => {
   try {
     await connectDatabase();
+    await ensurePlatformDefaults();
 
     const app = createApp();
     const httpServer = http.createServer(app);

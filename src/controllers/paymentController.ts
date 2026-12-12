@@ -9,6 +9,11 @@ import {
   queryStkStatus,
   parseCallback,
 } from '../services/mpesaService';
+import {
+  getEnabledPaymentProviders,
+  initiateProviderCollection,
+} from '../services/payments/paymentGateway';
+import { ensurePlatformDefaults } from '../config/seedPlatformDefaults';
 import { logger } from '../utils/logger';
 import type { InitiatePaymentInput } from '../validators/paymentValidators';
 
@@ -42,6 +47,12 @@ const providerComingSoonMessage = (provider: PaymentProvider): string => {
       return 'Airtel Money payments are coming soon. Please check back later.';
     case 'CARD':
       return 'Card payments are coming soon. Please check back later.';
+    case 'AZAMPAY':
+      return 'AzamPay payments are coming soon. Please check back later.';
+    case 'CASH':
+      return 'Pay cash directly.';
+    default:
+      return 'This payment method is coming soon.';
   }
 };
 
@@ -425,4 +436,171 @@ export const mpesaStatus = async (req: Request, res: Response): Promise<void> =>
 
   const result = await queryStkStatus(req.params.checkoutRequestId);
   res.json({ success: true, data: result });
+};
+
+// ------------------------------------------------------------------
+// GET /api/payments/providers — active payment methods configured by Super Admin
+// ------------------------------------------------------------------
+export const listActivePaymentProviders = async (
+  _req: Request,
+  res: Response
+): Promise<void> => {
+  await ensurePlatformDefaults();
+  const providers = await getEnabledPaymentProviders();
+  res.json({ success: true, data: { providers } });
+};
+
+// ------------------------------------------------------------------
+// POST /api/payments/azampay/initiate — pay for booking or ride via AzamPay
+// ------------------------------------------------------------------
+export const initiateAzamPay = async (
+  req: Request,
+  res: Response
+): Promise<void> => {
+  if (!req.user) throw new AppError('Authentication required', 401);
+  const { targetType, targetId, phone, method } = req.body as {
+    targetType: 'BOOKING' | 'RIDE';
+    targetId: string;
+    phone: string;
+    method?: string;
+  };
+
+  if (!targetType || !targetId || !phone) {
+    throw new AppError('targetType, targetId, and phone are required', 400);
+  }
+
+  const normalizedPhone = normalizeTanzaniaPhone(phone);
+
+  if (targetType === 'BOOKING') {
+    const booking = await prisma.booking.findUnique({ where: { id: targetId } });
+    if (!booking) throw new AppError('Booking not found', 404);
+    if (booking.guestId !== req.user.id) throw new AppError('Forbidden', 403);
+
+    const externalId = `BOOKING_${booking.id}`;
+    const result = await initiateProviderCollection('AZAMPAY', {
+      amount: Number(booking.totalPrice),
+      currency: booking.currency,
+      phoneNumber: normalizedPhone,
+      externalId,
+      method,
+    });
+
+    const payment = await prisma.payment.upsert({
+      where: { bookingId: booking.id },
+      update: {
+        provider: 'AZAMPAY',
+        status: result.status === 'FAILED' ? 'FAILED' : 'PENDING',
+        providerRef: result.providerRef ?? externalId,
+        phoneNumber: normalizedPhone,
+      },
+      create: {
+        bookingId: booking.id,
+        userId: req.user.id,
+        amount: booking.totalPrice,
+        currency: booking.currency,
+        provider: 'AZAMPAY',
+        status: result.status === 'FAILED' ? 'FAILED' : 'PENDING',
+        providerRef: result.providerRef ?? externalId,
+        phoneNumber: normalizedPhone,
+      },
+    });
+
+    res.json({
+      success: result.status !== 'FAILED',
+      message: result.message,
+      data: {
+        status: result.status,
+        providerRef: result.providerRef,
+        payment: serializePayment(payment),
+      },
+    });
+    return;
+  }
+
+  // targetType === 'RIDE'
+  const ride = await prisma.ride.findUnique({ where: { id: targetId } });
+  if (!ride) throw new AppError('Ride not found', 404);
+  if (ride.riderId !== req.user.id) throw new AppError('Forbidden', 403);
+
+  const fare = Number(ride.finalFare ?? ride.estimatedFare);
+  const externalId = `RIDE_${ride.id}`;
+  const result = await initiateProviderCollection('AZAMPAY', {
+    amount: fare,
+    currency: ride.currency,
+    phoneNumber: normalizedPhone,
+    externalId,
+    method,
+  });
+
+  await prisma.ride.update({
+    where: { id: ride.id },
+    data: {
+      paymentProvider: 'AZAMPAY',
+      providerRef: result.providerRef ?? externalId,
+    },
+  });
+
+  res.json({
+    success: result.status !== 'FAILED',
+    message: result.message,
+    data: { status: result.status, providerRef: result.providerRef },
+  });
+};
+
+// ------------------------------------------------------------------
+// POST /api/payments/azampay/callback — idempotent AzamPay webhook
+// ------------------------------------------------------------------
+export const azampayCallback = async (
+  req: Request,
+  res: Response
+): Promise<void> => {
+  const payload = req.body as {
+    utilityref?: string;
+    externalId?: string;
+    transactionId?: string;
+    transactionstatus?: string;
+    status?: string;
+  };
+
+  const ref = payload.utilityref ?? payload.externalId ?? '';
+  const txStatus = (payload.transactionstatus ?? payload.status ?? '').toLowerCase();
+  const isSuccess = txStatus === 'success' || txStatus === 'completed';
+
+  if (ref.startsWith('BOOKING_')) {
+    const bookingId = ref.replace('BOOKING_', '');
+    const existing = await prisma.payment.findUnique({ where: { bookingId } });
+    if (existing && existing.status !== 'SUCCESS') {
+      await prisma.$transaction(async (tx) => {
+        await tx.payment.update({
+          where: { id: existing.id },
+          data: {
+            status: isSuccess ? 'SUCCESS' : 'FAILED',
+            providerRef: payload.transactionId ?? existing.providerRef,
+            metadata: payload as any,
+          },
+        });
+        if (isSuccess) {
+          await tx.booking.update({
+            where: { id: bookingId },
+            data: { status: 'PAID' },
+          });
+        }
+      });
+    }
+  } else if (ref.startsWith('RIDE_')) {
+    const rideId = ref.replace('RIDE_', '');
+    const ride = await prisma.ride.findUnique({ where: { id: rideId } });
+    if (ride && ride.paymentStatus !== 'SUCCESS' && isSuccess) {
+      await prisma.ride.update({
+        where: { id: rideId },
+        data: {
+          paymentStatus: 'SUCCESS',
+          status: ride.status === 'COMPLETED' ? 'PAID' : ride.status,
+          providerRef: payload.transactionId ?? ride.providerRef,
+        },
+      });
+    }
+  }
+
+  res.json({ success: true });
 };

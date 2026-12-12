@@ -6,6 +6,9 @@ import {
   getPaymentForBooking,
   myPayments,
   mpesaStatus,
+  listActivePaymentProviders,
+  initiateAzamPay,
+  azampayCallback,
 } from '../controllers/paymentController';
 import { asyncHandler } from '../middleware/errorHandler';
 import { validate } from '../middleware/validate';
@@ -14,8 +17,15 @@ import { initiatePaymentSchema } from '../validators/paymentValidators';
 
 export const paymentRouter = Router();
 
-// Public — Safaricom hits this with no auth header
+// Public — AzamPay & Safaricom webhooks
+paymentRouter.post('/azampay/callback', asyncHandler(azampayCallback));
 paymentRouter.post('/mpesa/callback', asyncHandler(mpesaCallback));
+
+// Active payment providers configured by Super Admin
+paymentRouter.get('/providers', asyncHandler(listActivePaymentProviders));
+
+// Initiate AzamPay payment
+paymentRouter.post('/azampay/initiate', requireAuth, asyncHandler(initiateAzamPay));
 
 // Dev-only simulate
 paymentRouter.post(

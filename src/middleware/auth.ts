@@ -42,7 +42,11 @@ export const requireRole =
   (...allowed: Role[]) =>
   (req: Request, _res: Response, next: NextFunction): void => {
     if (!req.user) return next(new AppError('Authentication required', 401));
-    if (!allowed.includes(req.user.role)) {
+    // SUPER_ADMIN inherits ADMIN privileges automatically
+    const effectiveAllowed = allowed.includes('ADMIN') && !allowed.includes('SUPER_ADMIN')
+      ? [...allowed, 'SUPER_ADMIN' as Role]
+      : allowed;
+    if (!effectiveAllowed.includes(req.user.role)) {
       return next(new AppError('Insufficient permissions', 403));
     }
     next();
