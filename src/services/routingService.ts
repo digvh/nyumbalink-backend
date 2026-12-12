@@ -1,4 +1,5 @@
 import { config } from '../config';
+import { fuzzyHas, tokenize } from './fuzzyText';
 
 export interface RouteMetrics {
   distanceMeters: number;
@@ -218,11 +219,31 @@ export const geocodePlace = async (
   cityHint = 'Tanzania'
 ): Promise<{ name: string; lat: number; lng: number } | null> => {
   const lower = query.toLowerCase();
-  const known = KNOWN_TANZANIA_PLACES.find((p) =>
-    p.keywords.some((k) => lower.includes(k))
-  );
+  const tokens = tokenize(query);
+
+  const keywordMatches = (k: string) => {
+    if (k.length <= 3) {
+      return tokens.includes(k);
+    }
+    return lower.includes(k);
+  };
+
+  const known = KNOWN_TANZANIA_PLACES.find((p) => p.keywords.some(keywordMatches));
   if (known) {
     return { name: known.name, lat: known.lat, lng: known.lng };
+  }
+
+  // Fuzzy / incomplete-word match for typos & shorthand (e.g. "njro", "sakin", "arsha", "kilimnjro")
+  if (tokens.length > 0) {
+    const fuzzyKnown = KNOWN_TANZANIA_PLACES.find((p) =>
+      fuzzyHas(tokens, p.keywords.filter((k) => !k.includes(' ') && k.length > 3), {
+        allowPrefixFrom: 4,
+        exactShort: ['jro', 'ark', 'kia'],
+      })
+    );
+    if (fuzzyKnown) {
+      return { name: fuzzyKnown.name, lat: fuzzyKnown.lat, lng: fuzzyKnown.lng };
+    }
   }
 
   try {

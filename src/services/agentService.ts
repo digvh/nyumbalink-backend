@@ -4,6 +4,7 @@ import { config } from '../config';
 import { ensurePlatformDefaults } from '../config/seedPlatformDefaults';
 import { estimateAllVehicleOptions, getTzsPerUsd } from './ridePricingService';
 import { geocodePlace, haversineMeters } from './routingService';
+import { detectLanguageProfile, fuzzyHas, tokenize } from './fuzzyText';
 
 export interface AgentListingCard {
   id: string;
@@ -456,32 +457,33 @@ function detectSwahiliText(text: string): boolean {
 }
 
 function parseBudget(lower: string): { budget?: number; currency: 'TZS' | 'USD' } {
+  const tokens = tokenize(lower);
   const currency: 'TZS' | 'USD' =
-    lower.includes('$') || lower.includes('usd') || lower.includes('dollar') || lower.includes('dola')
+    lower.includes('$') || fuzzyHas(tokens, ['usd', 'dollar', 'dollars', 'dola'], { allowPrefixFrom: 4, exactShort: ['usd'] })
       ? 'USD'
       : 'TZS';
 
-  // Handle Swahili prefix forms like "laki 2", "elfu 50", "milioni 1.5", "buku 30"
-  const prefixMatch = lower.match(/(laki|elfu|milioni|buku)\s*(\d[\d.,]*)/);
+  // Handle Swahili prefix forms including incomplete words like "lak 2", "elf 50", "milion 1.5", "buk 30"
+  const prefixMatch = lower.match(/(laki?|elfu?|milioni?|buku?)\s*(\d[\d.,]*)/);
   if (prefixMatch) {
     const val = parseFloat(prefixMatch[2].replace(/,/g, ''));
     if (Number.isFinite(val)) {
       const unit = prefixMatch[1];
-      if (unit === 'laki') return { budget: val * 100_000, currency };
-      if (unit === 'elfu' || unit === 'buku') return { budget: val * 1_000, currency };
-      if (unit === 'milioni') return { budget: val * 1_000_000, currency };
+      if (unit.startsWith('lak')) return { budget: val * 100_000, currency };
+      if (unit.startsWith('elf') || unit.startsWith('buk')) return { budget: val * 1_000, currency };
+      if (unit.startsWith('milion')) return { budget: val * 1_000_000, currency };
     }
   }
 
   // Handle suffix forms like "250k", "50,000", "2m", "50 elfu", "2 laki"
-  const suffixMatch = lower.match(/(\d[\d,_.]*)\s*(k|m|elfu|laki|milioni|buku)?/);
+  const suffixMatch = lower.match(/(\d[\d,_.]*)\s*(k|m|elfu?|laki?|milioni?|buku?)?/);
   if (suffixMatch) {
     const val = parseFloat(suffixMatch[1].replace(/[,_]/g, ''));
     if (Number.isFinite(val)) {
-      const unit = suffixMatch[2];
-      if (unit === 'k' || unit === 'elfu' || unit === 'buku') return { budget: val * 1_000, currency };
-      if (unit === 'laki') return { budget: val * 100_000, currency };
-      if (unit === 'm' || unit === 'milioni') return { budget: val * 1_000_000, currency };
+      const unit = suffixMatch[2] ?? '';
+      if (unit === 'k' || unit.startsWith('elf') || unit.startsWith('buk')) return { budget: val * 1_000, currency };
+      if (unit.startsWith('lak')) return { budget: val * 100_000, currency };
+      if (unit === 'm' || unit.startsWith('milion')) return { budget: val * 1_000_000, currency };
       return { budget: val, currency };
     }
   }
@@ -500,221 +502,206 @@ function extractRideEndpoints(text: string): { pickupQuery?: string; dropoffQuer
 
 function parseFallbackIntent(text: string) {
   const lower = text.toLowerCase();
+  const tokens = tokenize(text);
   const { budget, currency } = parseBudget(lower);
 
   let category: string | undefined;
-  if (/\blodge(s)?\b/i.test(lower)) category = 'LODGE';
-  else if (/\bhotel(i|s)?\b/i.test(lower)) category = 'HOTEL';
+  if (fuzzyHas(tokens, ['lodge', 'lodges'], { allowPrefixFrom: 4, exactShort: ['ldg'] })) category = 'LODGE';
+  else if (fuzzyHas(tokens, ['hotel', 'hotels', 'hoteli'], { allowPrefixFrom: 4, exactShort: ['htl'] })) category = 'HOTEL';
   else if (
-    /\b(room|rooms|chumba|vyumba|self[\s-]?contained|kujitegemea)\b/i.test(lower)
+    fuzzyHas(tokens, ['room', 'rooms', 'chumba', 'vyumba', 'kujitegemea', 'apartment'], {
+      allowPrefixFrom: 4,
+      exactShort: ['rm', 'rms', 'apt', 'self'],
+    }) ||
+    /self[\s-]?cont/i.test(lower)
   ) {
     category = 'SELF_CONTAINED_ROOM';
-  } else if (/\b(land|ardhi|kiwanja|viwanja|plot|plots|shamba)\b/i.test(lower)) {
+  } else if (fuzzyHas(tokens, ['land', 'ardhi', 'kiwanja', 'viwanja', 'plot', 'plots', 'shamba'], { allowPrefixFrom: 4 })) {
     category = 'LAND';
-  } else if (/\b(restaurant|restaurants|chakula|mgahawa)\b/i.test(lower)) {
+  } else if (fuzzyHas(tokens, ['restaurant', 'restaurants', 'chakula', 'mgahawa'], { allowPrefixFrom: 5 })) {
     category = 'RESTAURANT';
   } else if (/\b(bar|bars|baa)\b/i.test(lower)) {
     category = 'BAR';
   }
 
-  const cities = [
-    'Arusha',
-    'Dar es Salaam',
-    'Zanzibar',
-    'Mwanza',
-    'Dodoma',
-    'Moshi',
-    'Kilimanjaro',
-    'Tanga',
-    'Mbeya',
-    'Morogoro',
+  const CITY_ALIASES: Array<{ city: string; keys: string[]; short?: string[] }> = [
+    { city: 'Arusha', keys: ['arusha', 'arsha', 'njiro', 'sakina'], short: ['ars'] },
+    { city: 'Dar es Salaam', keys: ['salaam', 'kinondoni', 'masaki', 'mbezi'], short: ['dar', 'dsm'] },
+    { city: 'Zanzibar', keys: ['zanzibar', 'unguja', 'stonetown', 'nungwi'], short: ['znz'] },
+    { city: 'Mwanza', keys: ['mwanza'], short: ['mwz'] },
+    { city: 'Dodoma', keys: ['dodoma'], short: ['ddm'] },
+    { city: 'Moshi', keys: ['moshi'] },
+    { city: 'Kilimanjaro', keys: ['kilimanjaro'] },
+    { city: 'Tanga', keys: ['tanga'] },
+    { city: 'Mbeya', keys: ['mbeya'] },
+    { city: 'Morogoro', keys: ['morogoro'] },
   ];
-  const city =
-    cities.find((c) => lower.includes(c.toLowerCase())) ??
-    (lower.includes('dar') ? 'Dar es Salaam' : undefined);
+  const matchedCity = CITY_ALIASES.find((c) =>
+    fuzzyHas(tokens, c.keys, { allowPrefixFrom: 4, exactShort: c.short })
+  );
+  const city = matchedCity?.city;
 
   const wantsAnyCity =
-    lower.includes('popote') ||
-    lower.includes('tanzania') ||
-    lower.includes('anywhere') ||
-    lower.includes('all cities');
+    fuzzyHas(tokens, ['popote', 'tanzania', 'anywhere']) || lower.includes('all cities');
 
   const sortCheapest =
-    lower.includes('cheap') ||
-    lower.includes('lowest') ||
-    lower.includes('budget') ||
-    lower.includes('nafuu') ||
-    lower.includes('rahisi') ||
+    fuzzyHas(tokens, ['cheap', 'cheapest', 'lowest', 'budget', 'nafuu', 'rahisi']) ||
     lower.includes('bei ndogo') ||
     lower.includes('bei ya chini');
 
   const asksCurrency =
-    (lower.includes('convert') ||
-      lower.includes('badilisha') ||
-      lower.includes('rate') ||
-      lower.includes('exchange') ||
+    (fuzzyHas(tokens, ['convert', 'badilisha', 'exchange', 'rate']) ||
       lower.includes('shilingi ngapi') ||
       lower.includes('how much in')) &&
-    (lower.includes('usd') || lower.includes('$') || lower.includes('tzs') || lower.includes('dollar') || lower.includes('dola'));
+    (lower.includes('$') || fuzzyHas(tokens, ['usd', 'tzs', 'dollar', 'dola'], { exactShort: ['usd', 'tzs'] }));
 
   const wantsRideStatus =
-    ((lower.includes('driver') || lower.includes('dereva') || /\bpin\b/i.test(lower)) &&
-      (lower.includes('where') ||
-        lower.includes('wapi') ||
-        lower.includes('status') ||
-        lower.includes('fika') ||
-        lower.includes('arrived'))) ||
-    lower.includes('track my ride');
+    ((fuzzyHas(tokens, ['driver', 'dereva'], { exactShort: ['pin'] }) &&
+      fuzzyHas(tokens, ['where', 'wapi', 'status', 'fika', 'arrived'])) ||
+      lower.includes('track my ride'));
 
   const wantsRide =
     !wantsRideStatus &&
     !asksCurrency &&
-    (lower.includes('ride') ||
-      lower.includes('taxi') ||
-      lower.includes('bolt') ||
-      lower.includes('boda') ||
-      lower.includes('bajaji') ||
-      lower.includes('usafiri') ||
-      lower.includes('safari van') ||
-      lower.includes('airport') ||
+    (fuzzyHas(tokens, [
+      'ride',
+      'taxi',
+      'bolt',
+      'boda',
+      'bodaboda',
+      'bajaji',
+      'usafiri',
+      'airport',
+      'pickup',
+      'nipeleke',
+      'peleka',
+      'kwenda',
+      'niitie',
+    ], { allowPrefixFrom: 4, exactShort: ['jro', 'ark', 'kia', 'baj', 'bod', 'njro'] }) ||
       lower.includes('uwanja wa ndege') ||
-      lower.includes('pickup') ||
-      /\bjro\b/i.test(lower) ||
-      lower.includes('nipeleke') ||
-      lower.includes('kwenda') ||
+      lower.includes('safari van') ||
       lower.includes('take me'));
 
   const isAirportPickup =
-    lower.includes('airport') ||
-    lower.includes('uwanja wa ndege') ||
-    /\bjro\b/i.test(lower) ||
-    /\bark\b/i.test(lower) ||
-    /\bkia\b/i.test(lower) ||
-    lower.includes('pickup');
+    fuzzyHas(tokens, ['airport', 'pickup'], {
+      allowPrefixFrom: 4,
+      exactShort: ['jro', 'ark', 'kia'],
+    }) || lower.includes('uwanja wa ndege');
 
   const asksPayment =
-    lower.includes('pay') ||
-    lower.includes('payment') ||
-    lower.includes('malipo') ||
-    lower.includes('lipa') ||
-    lower.includes('mpesa') ||
-    lower.includes('m-pesa') ||
-    lower.includes('azampay') ||
-    lower.includes('azam pay') ||
-    lower.includes('tigo') ||
-    lower.includes('airtel');
+    fuzzyHas(tokens, [
+      'payment',
+      'payments',
+      'malipo',
+      'lipa',
+      'mpesa',
+      'azampay',
+      'tigo',
+      'airtel',
+      'halopesa',
+    ], { allowPrefixFrom: 4 }) || /\bpay\b|m-pesa|azam pay/i.test(lower);
 
   const asksOwnerDirect =
-    lower.includes('owner') ||
-    lower.includes('landlord') ||
-    lower.includes('broker') ||
-    lower.includes('dalali') ||
-    lower.includes('mwenye nyumba') ||
-    lower.includes('contact') ||
-    lower.includes('whatsapp') ||
-    lower.includes('piga simu');
+    fuzzyHas(tokens, ['owner', 'landlord', 'broker', 'dalali', 'mwenye', 'contact', 'whatsapp'], {
+      allowPrefixFrom: 5,
+    }) || lower.includes('piga simu');
 
-  const asksFloorsOr3D =
-    lower.includes('floor') ||
-    lower.includes('ghorofa') ||
-    lower.includes('3d') ||
-    lower.includes('360') ||
-    lower.includes('panoram') ||
-    lower.includes('elevator') ||
-    lower.includes('lift');
+  const asksFloorsOr3D = fuzzyHas(tokens, [
+    'floor',
+    'floors',
+    'ghorofa',
+    'panorama',
+    'elevator',
+    'lift',
+  ], { allowPrefixFrom: 4, exactShort: ['3d', '360'] });
 
   const asksCancellation =
-    lower.includes('cancel') ||
-    lower.includes('refund') ||
-    lower.includes('ghairi') ||
-    lower.includes('rudisha pesa') ||
-    lower.includes('rejesha') ||
-    lower.includes('kukatisha');
+    fuzzyHas(tokens, ['cancel', 'refund', 'ghairi', 'rudisha', 'rejesha', 'kukatisha'], {
+      allowPrefixFrom: 4,
+    }) || /ghair|rudish|rejesh/i.test(lower);
 
   const asksVerificationSafety =
-    lower.includes('safe') ||
-    lower.includes('scam') ||
-    lower.includes('verify') ||
-    lower.includes('verified') ||
-    lower.includes('usalama') ||
-    lower.includes('uthibitisho') ||
-    lower.includes('uhakika') ||
-    lower.includes('hati') ||
-    lower.includes('title deed') ||
-    /\bnida\b/i.test(lower);
+    /\b(safe|safety|secure)\b/i.test(lower) ||
+    fuzzyHas(tokens, [
+      'scam',
+      'verify',
+      'verified',
+      'verification',
+      'usalama',
+      'uthibitisho',
+      'uhakika',
+      'hati',
+      'deed',
+    ], { exactShort: ['nida'] }) ||
+    lower.includes('title deed');
 
   const asksRegisterOwnerOrDriver =
-    ((lower.includes('list my') ||
-      lower.includes('upload') ||
-      lower.includes('register') ||
-      lower.includes('become') ||
-      lower.includes('sajili') ||
-      lower.includes('pakia') ||
-      lower.includes('kuwa')) &&
-      (lower.includes('property') ||
-        lower.includes('hotel') ||
-        lower.includes('driver') ||
-        lower.includes('owner') ||
-        lower.includes('nyumba') ||
-        lower.includes('dereva') ||
-        lower.includes('mwenye'))) ||
-    false;
+    fuzzyHas(tokens, ['register', 'upload', 'become', 'sajili', 'pakia']) &&
+    fuzzyHas(tokens, ['property', 'hotel', 'driver', 'owner', 'nyumba', 'dereva', 'mwenye']);
 
   const asksBookingHow =
     !budget &&
     !category &&
     (lower.includes('how to book') ||
       lower.includes('how do i book') ||
-      lower.includes('book a') ||
-      lower.includes('nawekaje nafasi') ||
-      lower.includes('kuweka nafasi') ||
       lower.includes('check-in') ||
-      lower.includes('check in'));
+      lower.includes('check in') ||
+      fuzzyHas(tokens, ['kuweka', 'nawekaje']));
 
-  const AMENITY_KEYWORD_MAP: Array<[RegExp, string]> = [
-    [/\bwifi\b|wi-fi|internet|mtandao/i, 'WiFi'],
-    [/\bpool\b|swimming|bwawa/i, 'Pool'],
-    [/\bbreakfast\b|kifungua kinywa/i, 'Breakfast'],
-    [/\bparking\b|maegesho/i, 'Parking'],
-    [/\bsea view\b|bahari/i, 'Sea View'],
-    [/\bmountain view\b|mlima/i, 'Mountain View'],
-    [/\bgym\b/i, 'Gym'],
-    [/\bac\b|air conditioning|kiyoyozi/i, 'AC'],
-    [/\bsafari\b|game drive/i, 'Game Drives'],
+  const AMENITY_FUZZY_MAP: Array<{ keys: string[]; short?: string[]; value: string }> = [
+    { keys: ['wifi', 'internet', 'mtandao'], short: ['wifi', 'wif'], value: 'WiFi' },
+    { keys: ['pool', 'swimming', 'bwawa'], short: ['pool'], value: 'Pool' },
+    { keys: ['breakfast', 'kifungua'], value: 'Breakfast' },
+    { keys: ['parking', 'maegesho'], value: 'Parking' },
+    { keys: ['bahari'], value: 'Sea View' },
+    { keys: ['mountain', 'mlima'], value: 'Mountain View' },
+    { keys: ['gym'], short: ['gym'], value: 'Gym' },
+    { keys: ['kiyoyozi'], short: ['ac'], value: 'AC' },
+    { keys: ['safari'], value: 'Game Drives' },
   ];
-  const matchedKeyword = AMENITY_KEYWORD_MAP.find(([rx]) => rx.test(lower))?.[1];
+  const matchedKeyword =
+    AMENITY_FUZZY_MAP.find(
+      (a) => fuzzyHas(tokens, a.keys, { exactShort: a.short }) || (a.value === 'Sea View' && lower.includes('sea view'))
+    )?.value;
 
   const isGreetingOrHow =
-    (!category &&
-      !budget &&
-      !wantsRide &&
-      !wantsRideStatus &&
-      !asksPayment &&
-      !asksCurrency &&
-      !asksOwnerDirect &&
-      !asksFloorsOr3D &&
-      !asksCancellation &&
-      !asksVerificationSafety &&
-      !asksRegisterOwnerOrDriver &&
-      !asksBookingHow &&
-      !matchedKeyword &&
-      (lower.length < 30 ||
-        lower.includes('how does') ||
-        lower.includes('inafanya kazi') ||
-        lower.includes('nyumbalink ni nini') ||
-        lower.includes('help') ||
-        lower.includes('msaada') ||
-        lower.includes('habari') ||
-        lower.includes('hello') ||
-        lower.includes('hi ') ||
-        lower === 'hi' ||
-        lower.includes('mambo'))) ||
-    false;
+    !category &&
+    !budget &&
+    !wantsRide &&
+    !wantsRideStatus &&
+    !asksPayment &&
+    !asksCurrency &&
+    !asksOwnerDirect &&
+    !asksFloorsOr3D &&
+    !asksCancellation &&
+    !asksVerificationSafety &&
+    !asksRegisterOwnerOrDriver &&
+    !asksBookingHow &&
+    !matchedKeyword &&
+    (lower.length < 30 ||
+      lower.includes('how does') ||
+      lower.includes('inafanya kazi') ||
+      lower.includes('nyumbalink ni nini') ||
+      fuzzyHas(tokens, ['help', 'msaada', 'habari', 'hello', 'mambo'], { exactShort: ['hi'] }));
 
-  const hasPropertySearchVerb =
-    /\b(find|search|show|stay|stays|accommodation|place|places|property|properties|rent|tafuta|nitafutie|pata|mahali|malazi)\b/i.test(
-      lower
-    );
+  const hasPropertySearchVerb = fuzzyHas(tokens, [
+    'find',
+    'search',
+    'show',
+    'stay',
+    'stays',
+    'accommodation',
+    'place',
+    'places',
+    'property',
+    'properties',
+    'rent',
+    'tafuta',
+    'nitafutie',
+    'nipatie',
+    'mahali',
+    'malazi',
+  ]);
 
   const hasExplicitSearchSignal = Boolean(
     category ||
@@ -725,7 +712,9 @@ function parseFallbackIntent(text: string) {
       (wantsAnyCity && hasPropertySearchVerb)
   );
 
-  const isSwahili = detectSwahiliText(text);
+  const langProfile = detectLanguageProfile(text);
+  const isSwahili = langProfile.isSwahili;
+  const isMixed = langProfile.isMixed;
 
   return {
     budget,
@@ -749,6 +738,7 @@ function parseFallbackIntent(text: string) {
     asksBookingHow,
     isGreetingOrHow,
     isSwahili,
+    isMixed,
   };
 }
 
@@ -831,7 +821,7 @@ export const runAgentChat = async (params: {
       const systemText =
         `You are "Ask Nyumba", the bilingual (English & Swahili) booking and transport assistant for NyumbaLink Tanzania (pilot city: Arusha). ` +
         `User location hint: ${params.cityHint ?? 'Arusha'} (${params.userLat ?? -3.3869}, ${params.userLng ?? 36.683}). ` +
-        `Always reply strictly in the customer's language (Swahili if they write Swahili, English if they write English). ` +
+        `Always reply strictly in the customer's language (Swahili if they write Swahili, English if they write English; if they mix Swahili+English Swanglish, typos, or incomplete words, infer their real intent naturally and reply cleanly in the dominant language or crisp bilingual Swahili+English). ` +
         `Platform facts: Enabled payment methods are [${paymentList}]. Customers connect directly with verified owners via WhatsApp/Phone/In-App Chat with zero broker (dalali) fees. Multi-story buildings offer an interactive 3D Building & Room Selector (floor number, room view, 360° preview). ` +
         `Always provide complete, accurate information returned by your tools: exact price in TZS & USD, price unit (per night / month / sale), address, rating, bedrooms/floors/amenities, and for rides: exact pickup, dropoff, distance (km), ETA (min), and fare in TZS & USD. ` +
         `Never invent prices, addresses, or driver locations. ` +

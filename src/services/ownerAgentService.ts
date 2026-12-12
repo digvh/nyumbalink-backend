@@ -5,6 +5,7 @@ import { config } from '../config';
 import { AppError } from '../middleware/errorHandler';
 import { getIO } from '../utils/ioRegistry';
 import { getTzsPerUsd } from './ridePricingService';
+import { detectLanguageProfile, fuzzyHas, tokenize } from './fuzzyText';
 
 export type InquiryChannel = 'IN_APP' | 'EMAIL' | 'SMS' | 'WHATSAPP';
 export type PostFrequency = 'ONCE_WEEKLY' | 'TWICE_WEEKLY' | 'THREE_TIMES_WEEKLY';
@@ -59,45 +60,7 @@ const callGeminiText = async (systemText: string, promptText: string): Promise<s
 };
 
 const detectSwahili = (text: string): boolean => {
-  const padded = ` ${text.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ')} `;
-  const markers = [
-    'habari',
-    'mambo',
-    'vipi',
-    'shikamoo',
-    'hujambo',
-    'asante',
-    'karibu',
-    'bei',
-    'nyumba',
-    'chumba',
-    'vyumba',
-    'shilingi',
-    'nataka',
-    'naomba',
-    'nahitaji',
-    'nina',
-    'tafuta',
-    'je',
-    'kuna',
-    'wapi',
-    'picha',
-    'ghorofa',
-    'malipo',
-    'lipa',
-    'punguzo',
-    'wazi',
-    'maji',
-    'umeme',
-    'usalama',
-    'kuona',
-    'naweza',
-    'usiku',
-    'mwezi',
-    'gani',
-    'ngapi',
-  ];
-  return markers.some((m) => padded.includes(` ${m} `));
+  return detectLanguageProfile(text).isSwahili;
 };
 
 // ------------------------------------------------------------------
@@ -228,7 +191,7 @@ export const draftOwnerInquiryReply = async (params: {
       ? 'Reply strictly in natural Tanzanian Swahili.'
       : agentConfig.languageMode === 'EN'
       ? 'Reply strictly in clear English.'
-      : 'Match the customer language (Swahili if they ask in Swahili, English if they ask in English; if unsure provide a short warm bilingual note).';
+      : 'Match the customer language (Swahili, English, or if they mix Swahili+English Swanglish/shorthand/typos, understand it naturally and reply clearly in the dominant language or brief bilingual Swahili+English).';
 
   const systemText =
     `You are the official Property Co-Pilot Agent for ${owner.name ?? 'Property Host'} on NyumbaLink Tanzania. ` +
@@ -272,11 +235,26 @@ export const draftOwnerInquiryReply = async (params: {
             : ` ${availUnits.length} room(s) currently open (e.g., Floor ${availUnits[0].floorNumber}, Unit ${availUnits[0].unitNumber} - ${availUnits[0].viewType} view).`
           : '';
       const amen = primary.amenities.slice(0, 6).join(', ');
-      const asksPrice = /bei|cost|price|how much|ngapi|punguzo|discount/i.test(lowerQ);
-      const asksRooms = /floor|ghorofa|room|chumba|vyumba|wazi|avail|book/i.test(lowerQ);
-      const asksAmen = /wifi|ac|water|maji|umeme|parking|security|usalama|breakfast|pool|amenit/i.test(lowerQ);
-      const asksWhere = /where|wapi|address|anwani|location|map|direction/i.test(lowerQ);
-      const asksPay = /pay|malipo|lipa|mpesa|azam|cash/i.test(lowerQ);
+      const qTokens = tokenize(params.customerMessage);
+      const asksPrice =
+        /bei|cost|price|how much|ngapi|punguzo|discount/i.test(lowerQ) ||
+        fuzzyHas(qTokens, ['price', 'cost', 'bei', 'punguzo', 'shilingi', 'discount'], {
+          exactShort: ['px'],
+        });
+      const asksRooms =
+        /floor|ghorofa|room|chumba|vyumba|wazi|avail|book/i.test(lowerQ) ||
+        fuzzyHas(qTokens, ['floor', 'ghorofa', 'room', 'rooms', 'chumba', 'vyumba', 'available', 'booking'], {
+          exactShort: ['rm', 'rms'],
+        });
+      const asksAmen =
+        /wifi|ac|water|maji|umeme|parking|security|usalama|breakfast|pool|amenit/i.test(lowerQ) ||
+        fuzzyHas(qTokens, ['wifi', 'water', 'maji', 'umeme', 'parking', 'security', 'usalama', 'breakfast', 'pool', 'amenities']);
+      const asksWhere =
+        /where|wapi|address|anwani|location|map|direction/i.test(lowerQ) ||
+        fuzzyHas(qTokens, ['where', 'wapi', 'address', 'anwani', 'location', 'directions']);
+      const asksPay =
+        /pay|malipo|lipa|mpesa|azam|cash/i.test(lowerQ) ||
+        fuzzyHas(qTokens, ['payment', 'malipo', 'mpesa', 'azampay', 'tigo', 'airtel', 'cash']);
 
       const unitSwMap: Record<string, string> = {
         night: 'usiku',
