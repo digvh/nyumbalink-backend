@@ -103,13 +103,6 @@ const KNOWN_TANZANIA_PLACES: Array<{
     city: 'Arusha',
   },
   {
-    keywords: ['clock tower', 'arusha center', 'arusha centre', 'arusha'],
-    name: 'Arusha Clock Tower, City Centre',
-    lat: -3.3694,
-    lng: 36.6946,
-    city: 'Arusha',
-  },
-  {
     keywords: ['njiro'],
     name: 'Njiro, Arusha',
     lat: -3.4017,
@@ -121,6 +114,13 @@ const KNOWN_TANZANIA_PLACES: Array<{
     name: 'Sakina, Arusha',
     lat: -3.3568,
     lng: 36.6647,
+    city: 'Arusha',
+  },
+  {
+    keywords: ['clock tower', 'arusha center', 'arusha centre', 'arusha'],
+    name: 'Arusha Clock Tower, City Centre',
+    lat: -3.3694,
+    lng: 36.6946,
     city: 'Arusha',
   },
   {

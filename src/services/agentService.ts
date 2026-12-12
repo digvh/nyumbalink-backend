@@ -25,6 +25,8 @@ export interface AgentListingCard {
   bedrooms?: number | null;
   bathrooms?: number | null;
   maxGuests?: number | null;
+  totalFloors?: number;
+  availableUnitsCount?: number;
   amenities: string[];
   ownerName?: string | null;
   isVerified: boolean;
@@ -178,6 +180,7 @@ async function runToolSearchListings(args: {
   city?: string;
   nights?: number;
   guests?: number;
+  sortCheapest?: boolean;
   userLat?: number;
   userLng?: number;
 }): Promise<{ listings: AgentListingCard[]; budgetTzs?: number; tzsPerUsd: number }> {
@@ -221,8 +224,9 @@ async function runToolSearchListings(args: {
     include: {
       photos: { orderBy: { order: 'asc' }, take: 1 },
       owner: { select: { name: true, idVerificationStatus: true } },
+      units: { where: { status: 'AVAILABLE' }, select: { id: true } },
     },
-    take: 40,
+    take: 50,
   });
 
   const mapped: AgentListingCard[] = raw.map((l) => {
@@ -257,6 +261,8 @@ async function runToolSearchListings(args: {
       bedrooms: l.bedrooms,
       bathrooms: l.bathrooms,
       maxGuests: l.maxGuests,
+      totalFloors: l.totalFloors,
+      availableUnitsCount: l.units.length,
       amenities: (l.amenities ?? []).slice(0, 6),
       ownerName: l.owner?.name ?? null,
       isVerified: l.isVerified || l.owner?.idVerificationStatus === 'VERIFIED',
@@ -270,6 +276,7 @@ async function runToolSearchListings(args: {
   const within = mapped
     .filter((m) => m.withinBudget)
     .sort((a, b) => {
+      if (args.sortCheapest) return a.totalEstimatedTzs - b.totalEstimatedTzs;
       if (a.distanceKm != null && b.distanceKm != null) {
         return a.distanceKm - b.distanceKm;
       }
@@ -286,6 +293,43 @@ async function runToolSearchListings(args: {
   return { listings: closest, budgetTzs, tzsPerUsd };
 }
 
+const BARE_CITY_NAMES = new Set([
+  'arusha',
+  'dar es salaam',
+  'dar',
+  'zanzibar',
+  'mwanza',
+  'dodoma',
+  'moshi',
+  'kilimanjaro',
+  'tanga',
+  'mbeya',
+  'morogoro',
+]);
+
+async function resolveSmartPlace(query: string, city: string) {
+  const clean = query.replace(/\s+in\s+[a-z\s]+$/i, '').trim();
+  if (clean.length >= 3 && !BARE_CITY_NAMES.has(clean.toLowerCase())) {
+    const matchingListing = await prisma.listing.findFirst({
+      where: {
+        isActive: true,
+        latitude: { not: null },
+        longitude: { not: null },
+        title: { contains: clean, mode: 'insensitive' },
+      },
+      select: { title: true, city: true, latitude: true, longitude: true },
+    });
+    if (matchingListing && matchingListing.latitude != null && matchingListing.longitude != null) {
+      return {
+        name: `${matchingListing.title} (${matchingListing.city})`,
+        lat: matchingListing.latitude,
+        lng: matchingListing.longitude,
+      };
+    }
+  }
+  return geocodePlace(clean || query, city);
+}
+
 async function runToolVehicleOptions(args: {
   pickupQuery?: string;
   dropoffQuery: string;
@@ -299,7 +343,7 @@ async function runToolVehicleOptions(args: {
   let pickupName = args.userLat != null ? 'Your current GPS location' : `${city} City Centre`;
 
   if (args.pickupQuery) {
-    const geo = await geocodePlace(args.pickupQuery, city);
+    const geo = await resolveSmartPlace(args.pickupQuery, city);
     if (geo) {
       pickupLat = geo.lat;
       pickupLng = geo.lng;
@@ -307,7 +351,7 @@ async function runToolVehicleOptions(args: {
     }
   }
 
-  const dropGeo = await geocodePlace(args.dropoffQuery, city);
+  const dropGeo = await resolveSmartPlace(args.dropoffQuery, city);
   const dropoffLat = dropGeo?.lat ?? -3.3869;
   const dropoffLng = dropGeo?.lng ?? 36.683;
   const dropoffName = dropGeo?.name ?? args.dropoffQuery;
@@ -332,59 +376,282 @@ async function runToolVehicleOptions(args: {
   };
 }
 
-function parseFallbackIntent(text: string) {
+function detectSwahiliText(text: string): boolean {
   const lower = text.toLowerCase();
+  const words = [
+    'habari',
+    'mambo',
+    'vipi',
+    'shikamoo',
+    'hujambo',
+    'asante',
+    'karibu',
+    'nina',
+    'nataka',
+    'naomba',
+    'nahitaji',
+    'ninahitaji',
+    'tafuta',
+    'nitafutie',
+    'nipatie',
+    'nipe',
+    'niitie',
+    'nipeleke',
+    'peleka',
+    'chumba',
+    'vyumba',
+    'nyumba',
+    'kupangisha',
+    'hoteli',
+    'kiwanja',
+    'ardhi',
+    'shamba',
+    'ghorofa',
+    'bei',
+    'nafuu',
+    'rahisi',
+    'shilingi',
+    'elfu',
+    'laki',
+    'milioni',
+    'buku',
+    'usafiri',
+    'uwanja',
+    'ndege',
+    'kwenda',
+    'kutoka',
+    'wapi',
+    'malipo',
+    'lipa',
+    'mwenye',
+    'dalali',
+    'je',
+    'kuna',
+    'ngapi',
+    'gani',
+    'msaada',
+    'dereva',
+    'fika',
+    'muda',
+    'popote',
+    'picha',
+    'kujitegemea',
+    'usiku',
+    'mwezi',
+  ];
+  const padded = ` ${lower.replace(/[^\p{L}\p{N}\s]/gu, ' ')} `;
+  return words.some((w) => padded.includes(` ${w} `));
+}
 
-  let currency: 'TZS' | 'USD' = lower.includes('$') || lower.includes('usd') || lower.includes('dollar') ? 'USD' : 'TZS';
-  let budget: number | undefined;
-  const numMatch = lower.match(/(\d[\d,._]*)\s*(k|m|elfu|milioni)?/);
-  if (numMatch) {
-    const rawNum = parseFloat(numMatch[1].replace(/[,_]/g, ''));
-    if (Number.isFinite(rawNum)) {
-      const unit = numMatch[2];
-      if (unit === 'k' || unit === 'elfu') budget = rawNum * 1000;
-      else if (unit === 'm' || unit === 'milioni') budget = rawNum * 1_000_000;
-      else budget = rawNum;
+function parseBudget(lower: string): { budget?: number; currency: 'TZS' | 'USD' } {
+  const currency: 'TZS' | 'USD' =
+    lower.includes('$') || lower.includes('usd') || lower.includes('dollar') || lower.includes('dola')
+      ? 'USD'
+      : 'TZS';
+
+  // Handle Swahili prefix forms like "laki 2", "elfu 50", "milioni 1.5", "buku 30"
+  const prefixMatch = lower.match(/(laki|elfu|milioni|buku)\s*(\d[\d.,]*)/);
+  if (prefixMatch) {
+    const val = parseFloat(prefixMatch[2].replace(/,/g, ''));
+    if (Number.isFinite(val)) {
+      const unit = prefixMatch[1];
+      if (unit === 'laki') return { budget: val * 100_000, currency };
+      if (unit === 'elfu' || unit === 'buku') return { budget: val * 1_000, currency };
+      if (unit === 'milioni') return { budget: val * 1_000_000, currency };
     }
   }
 
-  let category: string | undefined;
-  if (lower.includes('lodge')) category = 'LODGE';
-  else if (lower.includes('hotel') || lower.includes('hoteli')) category = 'HOTEL';
-  else if (lower.includes('room') || lower.includes('chumba') || lower.includes('vyumba') || lower.includes('self')) {
-    category = 'SELF_CONTAINED_ROOM';
-  } else if (lower.includes('land') || lower.includes('ardhi') || lower.includes('kiwanja') || lower.includes('plot')) {
-    category = 'LAND';
-  } else if (lower.includes('restaurant') || lower.includes('chakula')) category = 'RESTAURANT';
-  else if (lower.includes('bar')) category = 'BAR';
+  // Handle suffix forms like "250k", "50,000", "2m", "50 elfu", "2 laki"
+  const suffixMatch = lower.match(/(\d[\d,_.]*)\s*(k|m|elfu|laki|milioni|buku)?/);
+  if (suffixMatch) {
+    const val = parseFloat(suffixMatch[1].replace(/[,_]/g, ''));
+    if (Number.isFinite(val)) {
+      const unit = suffixMatch[2];
+      if (unit === 'k' || unit === 'elfu' || unit === 'buku') return { budget: val * 1_000, currency };
+      if (unit === 'laki') return { budget: val * 100_000, currency };
+      if (unit === 'm' || unit === 'milioni') return { budget: val * 1_000_000, currency };
+      return { budget: val, currency };
+    }
+  }
 
-  const cities = ['Arusha', 'Dar es Salaam', 'Zanzibar', 'Mwanza', 'Dodoma', 'Moshi', 'Tanga', 'Mbeya'];
-  const city = cities.find((c) => lower.includes(c.toLowerCase())) ?? (lower.includes('dar') ? 'Dar es Salaam' : undefined);
+  return { budget: undefined, currency };
+}
+
+function extractRideEndpoints(text: string): { pickupQuery?: string; dropoffQuery?: string } {
+  const fromMatch = text.match(/(?:from|kutoka)\s+([^,?.!]+?)(?=\s+(?:to|kwenda|mpaka|hadi)\s+|$)/i);
+  const toMatch = text.match(/(?:to|kwenda|mpaka|hadi)\s+([^?.!]+)$/i);
+  return {
+    pickupQuery: fromMatch?.[1]?.trim(),
+    dropoffQuery: toMatch?.[1]?.trim(),
+  };
+}
+
+function parseFallbackIntent(text: string) {
+  const lower = text.toLowerCase();
+  const { budget, currency } = parseBudget(lower);
+
+  let category: string | undefined;
+  if (/\blodge(s)?\b/i.test(lower)) category = 'LODGE';
+  else if (/\bhotel(i|s)?\b/i.test(lower)) category = 'HOTEL';
+  else if (
+    /\b(room|rooms|chumba|vyumba|self[\s-]?contained|kujitegemea)\b/i.test(lower)
+  ) {
+    category = 'SELF_CONTAINED_ROOM';
+  } else if (/\b(land|ardhi|kiwanja|viwanja|plot|plots|shamba)\b/i.test(lower)) {
+    category = 'LAND';
+  } else if (/\b(restaurant|restaurants|chakula|mgahawa)\b/i.test(lower)) {
+    category = 'RESTAURANT';
+  } else if (/\b(bar|bars|baa)\b/i.test(lower)) {
+    category = 'BAR';
+  }
+
+  const cities = [
+    'Arusha',
+    'Dar es Salaam',
+    'Zanzibar',
+    'Mwanza',
+    'Dodoma',
+    'Moshi',
+    'Kilimanjaro',
+    'Tanga',
+    'Mbeya',
+    'Morogoro',
+  ];
+  const city =
+    cities.find((c) => lower.includes(c.toLowerCase())) ??
+    (lower.includes('dar') ? 'Dar es Salaam' : undefined);
+
+  const wantsAnyCity =
+    lower.includes('popote') ||
+    lower.includes('tanzania') ||
+    lower.includes('anywhere') ||
+    lower.includes('all cities');
+
+  const sortCheapest =
+    lower.includes('cheap') ||
+    lower.includes('lowest') ||
+    lower.includes('budget') ||
+    lower.includes('nafuu') ||
+    lower.includes('rahisi') ||
+    lower.includes('bei ndogo') ||
+    lower.includes('bei ya chini');
+
+  const asksCurrency =
+    (lower.includes('convert') ||
+      lower.includes('badilisha') ||
+      lower.includes('rate') ||
+      lower.includes('exchange') ||
+      lower.includes('shilingi ngapi') ||
+      lower.includes('how much in')) &&
+    (lower.includes('usd') || lower.includes('$') || lower.includes('tzs') || lower.includes('dollar') || lower.includes('dola'));
+
+  const wantsRideStatus =
+    ((lower.includes('driver') || lower.includes('dereva') || /\bpin\b/i.test(lower)) &&
+      (lower.includes('where') ||
+        lower.includes('wapi') ||
+        lower.includes('status') ||
+        lower.includes('fika') ||
+        lower.includes('arrived'))) ||
+    lower.includes('track my ride');
 
   const wantsRide =
-    lower.includes('ride') ||
-    lower.includes('taxi') ||
-    lower.includes('bolt') ||
-    lower.includes('boda') ||
-    lower.includes('bajaji') ||
-    lower.includes('usafiri') ||
-    lower.includes('airport') ||
-    lower.includes('pickup') ||
-    lower.includes('jro') ||
-    lower.includes('take me');
+    !wantsRideStatus &&
+    !asksCurrency &&
+    (lower.includes('ride') ||
+      lower.includes('taxi') ||
+      lower.includes('bolt') ||
+      lower.includes('boda') ||
+      lower.includes('bajaji') ||
+      lower.includes('usafiri') ||
+      lower.includes('safari van') ||
+      lower.includes('airport') ||
+      lower.includes('uwanja wa ndege') ||
+      lower.includes('pickup') ||
+      /\bjro\b/i.test(lower) ||
+      lower.includes('nipeleke') ||
+      lower.includes('kwenda') ||
+      lower.includes('take me'));
 
   const isAirportPickup =
-    lower.includes('airport') || lower.includes('jro') || lower.includes('ark') || lower.includes('pickup');
+    lower.includes('airport') ||
+    lower.includes('uwanja wa ndege') ||
+    /\bjro\b/i.test(lower) ||
+    /\bark\b/i.test(lower) ||
+    /\bkia\b/i.test(lower) ||
+    lower.includes('pickup');
 
-  const isSwahili =
-    lower.includes('nina') ||
-    lower.includes('tafuta') ||
-    lower.includes('chumba') ||
-    lower.includes('karibu') ||
-    lower.includes('usafiri') ||
-    lower.includes('habari');
+  const asksPayment =
+    lower.includes('pay') ||
+    lower.includes('payment') ||
+    lower.includes('malipo') ||
+    lower.includes('lipa') ||
+    lower.includes('mpesa') ||
+    lower.includes('m-pesa') ||
+    lower.includes('azampay') ||
+    lower.includes('azam pay') ||
+    lower.includes('tigo') ||
+    lower.includes('airtel');
 
-  return { budget, currency, category, city, wantsRide, isAirportPickup, isSwahili };
+  const asksOwnerDirect =
+    lower.includes('owner') ||
+    lower.includes('landlord') ||
+    lower.includes('broker') ||
+    lower.includes('dalali') ||
+    lower.includes('mwenye nyumba') ||
+    lower.includes('contact') ||
+    lower.includes('whatsapp') ||
+    lower.includes('piga simu');
+
+  const asksFloorsOr3D =
+    lower.includes('floor') ||
+    lower.includes('ghorofa') ||
+    lower.includes('3d') ||
+    lower.includes('360') ||
+    lower.includes('panoram') ||
+    lower.includes('elevator') ||
+    lower.includes('lift');
+
+  const isGreetingOrHow =
+    (!category &&
+      !budget &&
+      !wantsRide &&
+      !wantsRideStatus &&
+      !asksPayment &&
+      !asksCurrency &&
+      !asksOwnerDirect &&
+      !asksFloorsOr3D &&
+      (lower.length < 35 ||
+        lower.includes('how does') ||
+        lower.includes('inafanya kazi') ||
+        lower.includes('nyumbalink ni nini') ||
+        lower.includes('help') ||
+        lower.includes('msaada') ||
+        lower.includes('habari') ||
+        lower.includes('hello') ||
+        lower.includes('hi ') ||
+        lower === 'hi' ||
+        lower.includes('mambo'))) ||
+    false;
+
+  const isSwahili = detectSwahiliText(text);
+
+  return {
+    budget,
+    currency,
+    category,
+    city,
+    wantsAnyCity,
+    sortCheapest,
+    wantsRide,
+    wantsRideStatus,
+    isAirportPickup,
+    asksPayment,
+    asksCurrency,
+    asksOwnerDirect,
+    asksFloorsOr3D,
+    isGreetingOrHow,
+    isSwahili,
+  };
 }
 
 export const runAgentChat = async (params: {
@@ -457,11 +724,18 @@ export const runAgentChat = async (params: {
   if (config.gemini.apiKey) {
     try {
       mode = 'gemini';
+      const enabledPayments = await prisma.paymentProviderConfig.findMany({
+        where: { isEnabled: true },
+        orderBy: { sortOrder: 'asc' },
+        select: { displayName: true },
+      });
+      const paymentList = enabledPayments.map((p) => p.displayName).join(', ') || 'AzamPay, M-Pesa, Cash';
       const systemText =
         `You are "Ask Nyumba", the bilingual (English & Swahili) booking and transport assistant for NyumbaLink Tanzania (pilot city: Arusha). ` +
         `User location hint: ${params.cityHint ?? 'Arusha'} (${params.userLat ?? -3.3869}, ${params.userLng ?? 36.683}). ` +
-        `Always reply in the user's language (Swahili or English). ` +
-        `Always provide complete, accurate information returned by your tools: exact price in TZS & USD, price unit (per night / month / sale), address, rating, bedrooms/amenities, and for rides: exact pickup, dropoff, distance (km), ETA (min), and fare in TZS & USD. ` +
+        `Always reply strictly in the customer's language (Swahili if they write Swahili, English if they write English). ` +
+        `Platform facts: Enabled payment methods are [${paymentList}]. Customers connect directly with verified owners via WhatsApp/Phone/In-App Chat with zero broker (dalali) fees. Multi-story buildings offer an interactive 3D Building & Room Selector (floor number, room view, 360° preview). ` +
+        `Always provide complete, accurate information returned by your tools: exact price in TZS & USD, price unit (per night / month / sale), address, rating, bedrooms/floors/amenities, and for rides: exact pickup, dropoff, distance (km), ETA (min), and fare in TZS & USD. ` +
         `Never invent prices, addresses, or driver locations. ` +
         `Never book or request a ride without first calling prepareBooking or prepareRide so the user sees a confirmation button.`;
 
@@ -668,45 +942,162 @@ export const runAgentChat = async (params: {
   if (!reply) {
     mode = 'smart-fallback';
     const intent = parseFallbackIntent(params.message);
-    const city = intent.city ?? params.cityHint ?? 'Arusha';
+    const city = intent.wantsAnyCity ? undefined : intent.city ?? params.cityHint ?? 'Arusha';
 
-    if (intent.wantsRide) {
+    if (intent.wantsRideStatus) {
+      if (!params.userId) {
+        reply = intent.isSwahili
+          ? 'Tafadhali ingia kwenye akaunti yako kwanza ili nikuonyeshe mahali dereva wako alipo, namba yake ya simu, na Start PIN ya safari.'
+          : 'Please log in first so I can check your live driver location, driver phone, plate number, and ride Start PIN.';
+      } else {
+        const ride = await prisma.ride.findFirst({
+          where: { riderId: params.userId },
+          orderBy: { requestedAt: 'desc' },
+          include: {
+            vehicleType: true,
+            vehicle: true,
+            driverUser: {
+              select: {
+                name: true,
+                phone: true,
+                driverProfile: { select: { currentLat: true, currentLng: true, ratingAvg: true } },
+              },
+            },
+          },
+        });
+        if (!ride) {
+          reply = intent.isSwahili
+            ? 'Huna safari ya NyumbaRide kwa sasa. Niambie unataka kwenda wapi (mfano "Usafiri kwenda Njiro") nikuombee gari au Bajaji.'
+            : 'You do not have an active NyumbaRide right now. Tell me your destination (e.g. "Ride to Njiro") to request a Bajaji, car, or airport transfer.';
+        } else {
+          const driverName = ride.driverUser?.name ?? (intent.isSwahili ? 'Anatafutwa...' : 'Assigning driver...');
+          const plate = ride.vehicle?.plateNumber ? ` (${ride.vehicle.plateNumber})` : '';
+          reply = intent.isSwahili
+            ? `Hali ya safari yako: *${ride.status}*\n• Kutoka: ${ride.pickupAddress} → Kwenda: ${ride.dropoffAddress}\n• Usafiri: ${ride.vehicleType.name}${plate}\n• Dereva: ${driverName}${ride.driverUser?.phone ? ` (${ride.driverUser.phone})` : ''}\n• Start PIN: ${ride.startPin}\nUnaweza kufuatilia dereva moja kwa moja kwenye ukurasa wa NyumbaRide.`
+            : `Your ride status: *${ride.status}*\n• Route: ${ride.pickupAddress} → ${ride.dropoffAddress}\n• Vehicle: ${ride.vehicleType.name}${plate}\n• Driver: ${driverName}${ride.driverUser?.phone ? ` (${ride.driverUser.phone})` : ''}\n• Start PIN: ${ride.startPin}\nYou can track the driver live on the Rides page.`;
+        }
+      }
+    } else if (intent.wantsRide) {
+      const { pickupQuery, dropoffQuery } = extractRideEndpoints(params.message);
       const rideRes = await runToolVehicleOptions({
-        pickupQuery: intent.isAirportPickup ? 'Kilimanjaro Airport' : undefined,
-        dropoffQuery: intent.isAirportPickup ? 'Arusha Clock Tower' : params.message,
-        city,
+        pickupQuery: pickupQuery || (intent.isAirportPickup ? 'Kilimanjaro Airport' : undefined),
+        dropoffQuery: dropoffQuery || (intent.isAirportPickup ? 'Arusha Clock Tower' : params.message),
+        city: city ?? 'Arusha',
         userLat: params.userLat,
         userLng: params.userLng,
       });
       rideOptions = rideRes.options;
       rideContext = { city: rideRes.city, pickup: rideRes.pickup, dropoff: rideRes.dropoff };
 
+      const cheapestOption = rideOptions[0];
       reply = intent.isSwahili
-        ? `Hapa kuna machaguo sahihi ya NyumbaRide (${city}) kutoka ${rideRes.pickup.address} kwenda ${rideRes.dropoff.address}. Chagua usafiri hapa chini kuomba moja kwa moja:`
-        : `Here are NyumbaRide options in ${city} from ${rideRes.pickup.address} to ${rideRes.dropoff.address}. Tap "Request" on any vehicle below to book immediately and track your driver live:`;
-    } else {
+        ? `Hapa kuna machaguo sahihi ya NyumbaRide (${rideRes.city}) kutoka ${rideRes.pickup.address} kwenda ${rideRes.dropoff.address}${cheapestOption ? ` (kuanzia TZS ${cheapestOption.estimatedFareTzs.toLocaleString()} / $${cheapestOption.estimatedFareUsd})` : ''}. Bonyeza "Request" chini kuomba moja kwa moja:`
+        : `Here are NyumbaRide options in ${rideRes.city} from ${rideRes.pickup.address} to ${rideRes.dropoff.address}${cheapestOption ? ` (starting from TZS ${cheapestOption.estimatedFareTzs.toLocaleString()} / $${cheapestOption.estimatedFareUsd})` : ''}. Tap "Request" below to book immediately and track your driver live:`;
+    } else if (intent.asksCurrency && intent.budget) {
+      const rate = await getTzsPerUsd();
+      if (intent.currency === 'USD') {
+        const tzs = Math.round(intent.budget * rate);
+        reply = intent.isSwahili
+          ? `$${intent.budget.toLocaleString()} USD ni takriban **TZS ${tzs.toLocaleString()}** (kwa kiwango cha sasa cha 1 USD = ${rate.toLocaleString()} TZS).`
+          : `$${intent.budget.toLocaleString()} USD is approximately **TZS ${tzs.toLocaleString()}** (at current platform rate: 1 USD = ${rate.toLocaleString()} TZS).`;
+      } else {
+        const usd = Number((intent.budget / rate).toFixed(2));
+        reply = intent.isSwahili
+          ? `TZS ${intent.budget.toLocaleString()} ni takriban **$${usd} USD** (1 USD = ${rate.toLocaleString()} TZS).`
+          : `TZS ${intent.budget.toLocaleString()} is approximately **$${usd} USD** (1 USD = ${rate.toLocaleString()} TZS).`;
+      }
+    } else if (intent.asksPayment) {
+      const [providers, rate] = await Promise.all([
+        prisma.paymentProviderConfig.findMany({
+          where: { isEnabled: true },
+          orderBy: { sortOrder: 'asc' },
+        }),
+        getTzsPerUsd(),
+      ]);
+      const names = providers.map((p) => p.displayName).join(', ') || 'AzamPay, M-Pesa, Tigo Pesa, Airtel Money, Cash';
+      reply = intent.isSwahili
+        ? `NyumbaLink inakubali njia zifuatazo za malipo zilizowezeshwa sasa hivi: **${names}**. Pia unaweza kubadilisha sarafu kati ya **TZS** na **USD** (1 USD = ${rate.toLocaleString()} TZS) wakati wowote.`
+        : `NyumbaLink currently supports these enabled payment methods: **${names}**. You can also toggle prices anytime between **TZS** and **USD** (current rate: 1 USD = ${rate.toLocaleString()} TZS).`;
+    } else if (intent.asksOwnerDirect) {
       const searchRes = await runToolSearchListings({
-        budget: intent.budget,
-        currency: intent.currency,
+        city,
         category: intent.category,
+        userLat: params.userLat,
+        userLng: params.userLng,
+      });
+      listings = searchRes.listings.slice(0, 3);
+      reply = intent.isSwahili
+        ? `Kwenye NyumbaLink unawasiliana **moja kwa moja na mwenye nyumba** bila dalali wala ada za ziada! Fungua nyumba yoyote hapa chini kubonyeza **WhatsApp**, **Piga Simu**, au **Ujumbe (Chat)** ndani ya mfumo:`
+        : `On NyumbaLink you connect **directly with verified property owners** — zero broker/dalali markups! Open any listing below to use one-tap **WhatsApp**, **Phone Call**, or **In-App Chat**:`;
+    } else if (intent.asksFloorsOr3D) {
+      let searchRes = await runToolSearchListings({
         city,
         userLat: params.userLat,
         userLng: params.userLng,
       });
+      if (!searchRes.listings.some((l) => (l.availableUnitsCount ?? 0) > 0 || (l.totalFloors ?? 1) > 1)) {
+        searchRes = await runToolSearchListings({
+          userLat: params.userLat,
+          userLng: params.userLng,
+        });
+      }
+      listings = searchRes.listings
+        .sort((a, b) => (b.availableUnitsCount ?? 0) - (a.availableUnitsCount ?? 0))
+        .slice(0, 4);
+      reply = intent.isSwahili
+        ? `Ndiyo! Kwa hoteli, lodge, na nyumba za kupangisha zenye ghorofa, fungua ukurasa wa nyumba kisha utumie **Mwonekano wa 3D (3D Building Selector)** kuona kila ghorofa, namba ya chumba, upande wa view (Bahari/Mlima/Mji), na picha ya 360° kabla ya kuweka nafasi:`
+        : `Yes! On multi-story hotels, lodges, and apartments, open any listing to use the interactive **3D Building Selector** — pick your exact floor, room number, view direction, elevator/balcony amenities, and 360° room preview before booking:`;
+    } else if (intent.isGreetingOrHow) {
+      reply = intent.isSwahili
+        ? `Habari! Mimi ni **Ask Nyumba**, msaidizi wako wa NyumbaLink Tanzania. Ninaweza kukusaidia:\n• Kutafuta hoteli, lodge, vyumba vya kujitegemea, migahawa, au viwanja kwa bajeti yako (mfano: *"Nina 250,000 TZS, nitafutie lodge Arusha"*)\n• Kuomba usafiri wa NyumbaRide (Boda, Bajaji, Gari, Safari Van, Airport Pickup) na kufuatilia dereva mubashara\n• Kukokotoa TZS/USD, malipo ya AzamPay/M-Pesa, na kuwasiliana na mwenye nyumba moja kwa moja.`
+        : `Hello! I am **Ask Nyumba**, your bilingual Tanzania travel & property assistant. Ask me to:\n• Find hotels, lodges, self-contained rooms, restaurants, bars, or land by budget (e.g. *"Find me a cheap room in Arusha under 600,000 TZS"*)\n• Request a **NyumbaRide** (Boda, Bajaji, Economy, Comfort, Safari Van, Airport Transfer) with live driver tracking\n• Check payment methods, 3D floor/room views, TZS/USD conversion, or connect directly with verified owners.`;
+    } else {
+      let searchRes = await runToolSearchListings({
+        budget: intent.budget,
+        currency: intent.currency,
+        category: intent.category,
+        city,
+        sortCheapest: intent.sortCheapest,
+        userLat: params.userLat,
+        userLng: params.userLng,
+      });
+
+      let searchedAllFallback = false;
+      if (searchRes.listings.length === 0 && city) {
+        searchRes = await runToolSearchListings({
+          budget: intent.budget,
+          currency: intent.currency,
+          category: intent.category,
+          city: undefined,
+          sortCheapest: intent.sortCheapest,
+          userLat: params.userLat,
+          userLng: params.userLng,
+        });
+        searchedAllFallback = searchRes.listings.length > 0;
+      }
+
       listings = searchRes.listings;
+      const areaLabel = searchedAllFallback ? 'Tanzania' : city ?? 'Tanzania';
 
       if (listings.length === 0) {
         reply = intent.isSwahili
-          ? `Samahani, sikupata nyumba au lodge zinazolingana moja kwa moja katika ${city}. Jaribu kuongeza bajeti au kubadili eneo.`
-          : `I couldn't find an exact match in ${city} right now. Try adjusting your budget or choosing another city.`;
+          ? `Samahani, sikupata nyumba, chumba, au kiwanja kinacholingana moja kwa moja katika ${areaLabel}. Jaribu kubadili aina ya nyumba au kuongeza bajeti.`
+          : `I couldn't find an exact match in ${areaLabel} right now. Try adjusting your category, budget, or city.`;
       } else if (searchRes.budgetTzs && !listings.some((l) => l.withinBudget)) {
         reply = intent.isSwahili
-          ? `Hakuna iliyo chini ya ${searchRes.budgetTzs.toLocaleString()} TZS, lakini hizi ndizo chaguo za bei nafuu zaidi karibu na ${city}:`
-          : `Nothing matched strictly under ${searchRes.budgetTzs.toLocaleString()} TZS, so here are the most affordable options near ${city}:`;
+          ? `Hakuna iliyo chini ya TZS ${searchRes.budgetTzs.toLocaleString()}, lakini hizi ndizo chaguo za bei nafuu zaidi ${searchedAllFallback ? 'nchini Tanzania' : `karibu na ${areaLabel}`}:`
+          : `Nothing matched strictly under TZS ${searchRes.budgetTzs.toLocaleString()}, so here are the most affordable options ${searchedAllFallback ? 'across Tanzania' : `near ${areaLabel}`}:`;
       } else {
+        const top = listings[0];
+        const floorInfo =
+          top.availableUnitsCount && top.availableUnitsCount > 0
+            ? intent.isSwahili
+              ? ` (vyumba ${top.availableUnitsCount} wazi kwenye ghorofa ${top.totalFloors ?? 1})`
+              : ` (${top.availableUnitsCount} rooms open across ${top.totalFloors ?? 1} floor(s))`
+            : '';
         reply = intent.isSwahili
-          ? `Nimepata chaguo ${listings.length} sahihi ${searchRes.budgetTzs ? `ndani ya bajeti yako (${searchRes.budgetTzs.toLocaleString()} TZS) ` : ''}karibu na ${city} (unaweza pia kuomba usafiri baada ya kuchagua):`
-          : `I found ${listings.length} matching options ${searchRes.budgetTzs ? `within your budget (${searchRes.budgetTzs.toLocaleString()} TZS) ` : ''}near ${city}:`;
+          ? `Nimepata chaguo ${listings.length} sahihi ${searchRes.budgetTzs ? `ndani ya bajeti yako (TZS ${searchRes.budgetTzs.toLocaleString()}) ` : ''}${searchedAllFallback ? 'nchini Tanzania' : `karibu na ${areaLabel}`}. Ya juu ni **${top.title}** kwa **TZS ${top.priceTzs.toLocaleString()} (~$${top.priceUsd})/${top.priceUnit}**${floorInfo}:`
+          : `I found ${listings.length} matching options ${searchRes.budgetTzs ? `within your budget (TZS ${searchRes.budgetTzs.toLocaleString()}) ` : ''}${searchedAllFallback ? 'across Tanzania' : `near ${areaLabel}`}. Top match: **${top.title}** at **TZS ${top.priceTzs.toLocaleString()} (~$${top.priceUsd})/${top.priceUnit}**${floorInfo}:`;
       }
     }
   }

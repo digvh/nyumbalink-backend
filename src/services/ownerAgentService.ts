@@ -59,28 +59,45 @@ const callGeminiText = async (systemText: string, promptText: string): Promise<s
 };
 
 const detectSwahili = (text: string): boolean => {
-  const lower = text.toLowerCase();
+  const padded = ` ${text.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ')} `;
   const markers = [
     'habari',
+    'mambo',
+    'vipi',
+    'shikamoo',
+    'hujambo',
+    'asante',
+    'karibu',
     'bei',
     'nyumba',
     'chumba',
     'vyumba',
     'shilingi',
-    'karibu',
-    'tanzania',
-    'arusha',
-    'mambo',
-    'vipi',
     'nataka',
     'naomba',
+    'nahitaji',
+    'nina',
+    'tafuta',
     'je',
     'kuna',
     'wapi',
     'picha',
     'ghorofa',
+    'malipo',
+    'lipa',
+    'punguzo',
+    'wazi',
+    'maji',
+    'umeme',
+    'usalama',
+    'kuona',
+    'naweza',
+    'usiku',
+    'mwezi',
+    'gani',
+    'ngapi',
   ];
-  return markers.filter((m) => lower.includes(m)).length >= 2;
+  return markers.some((m) => padded.includes(` ${m} `));
 };
 
 // ------------------------------------------------------------------
@@ -160,7 +177,12 @@ export const draftOwnerInquiryReply = async (params: {
 
   if (!owner) throw new AppError('Owner account not found', 404);
 
-  const primary = listings[0] ?? null;
+  const lowerQ = params.customerMessage.toLowerCase();
+  const matchedByName =
+    !params.listingId
+      ? listings.find((l) => lowerQ.includes(l.title.toLowerCase()))
+      : undefined;
+  const primary = matchedByName ?? listings[0] ?? null;
   const pricePair = primary
     ? formatPricePair(Number(primary.price), primary.currency, tzsPerUsd)
     : null;
@@ -249,27 +271,86 @@ export const draftOwnerInquiryReply = async (params: {
             ? ` Tuna vyumba ${availUnits.length} wazi (mfano Ghorofa ${availUnits[0].floorNumber}, Chumba ${availUnits[0].unitNumber} - ${availUnits[0].viewType}).`
             : ` ${availUnits.length} room(s) currently open (e.g., Floor ${availUnits[0].floorNumber}, Unit ${availUnits[0].unitNumber} - ${availUnits[0].viewType} view).`
           : '';
-      const amen = primary.amenities.slice(0, 4).join(', ');
+      const amen = primary.amenities.slice(0, 6).join(', ');
+      const asksPrice = /bei|cost|price|how much|ngapi|punguzo|discount/i.test(lowerQ);
+      const asksRooms = /floor|ghorofa|room|chumba|vyumba|wazi|avail|book/i.test(lowerQ);
+      const asksAmen = /wifi|ac|water|maji|umeme|parking|security|usalama|breakfast|pool|amenit/i.test(lowerQ);
+      const asksWhere = /where|wapi|address|anwani|location|map|direction/i.test(lowerQ);
+      const asksPay = /pay|malipo|lipa|mpesa|azam|cash/i.test(lowerQ);
+
+      const unitSwMap: Record<string, string> = {
+        night: 'usiku',
+        month: 'mwezi',
+        sale: 'mauzo',
+      };
+      const unitSw = unitSwMap[primary.priceUnit] ?? primary.priceUnit;
+
       if (params.channel === 'SMS') {
+        const payShortSw = asksPay ? ' Malipo: AzamPay/M-Pesa/Cash.' : '';
+        const payShortEn = asksPay ? ' Pay via AzamPay/M-Pesa/Cash.' : '';
         reply = useSw
-          ? `${primary.title} (${primary.city}): TZS ${pricePair.tzs.toLocaleString()} (~$${pricePair.usd})/${primary.priceUnit}.${unitSnippet} Weka nafasi NyumbaLink${owner.phone ? ` au piga ${owner.phone}` : ''}.`
-          : `${primary.title} in ${primary.city}: TZS ${pricePair.tzs.toLocaleString()} (~$${pricePair.usd})/${primary.priceUnit}.${unitSnippet} Book on NyumbaLink${owner.phone ? ` or call ${owner.phone}` : ''}.`;
+          ? `${primary.title} (${primary.city}): TZS ${pricePair.tzs.toLocaleString()} (~$${pricePair.usd})/${unitSw}.${unitSnippet}${payShortSw} Weka nafasi NyumbaLink${owner.phone ? ` au piga ${owner.phone}` : ''}.`
+          : `${primary.title} in ${primary.city}: TZS ${pricePair.tzs.toLocaleString()} (~$${pricePair.usd})/${primary.priceUnit}.${unitSnippet}${payShortEn} Book on NyumbaLink${owner.phone ? ` or call ${owner.phone}` : ''}.`;
       } else if (useSw) {
-        reply =
-          `Habari ${params.customerName ?? 'Mgeni'}! Asante kwa kuulizia *${primary.title}* iliyopo ${primary.city}, ${primary.region}.\n` +
-          `• Bei: TZS ${pricePair.tzs.toLocaleString()} (~USD $${pricePair.usd}) kwa ${primary.priceUnit}\n` +
-          (primary.address ? `• Anwani: ${primary.address}\n` : '') +
-          (amen ? `• Huduma: ${amen}\n` : '') +
-          (unitSnippet ? `• Upatikanaji:${unitSnippet}\n` : '') +
-          `Unaweza kubonyeza "Book" moja kwa moja kwenye NyumbaLink${owner.phone ? ` au tuwasiliane kwa ${owner.phone}` : ''}. Karibu sana!`;
+        const lines: string[] = [
+          `Habari ${params.customerName ?? 'Mgeni'}! Asante kwa kuulizia *${primary.title}* (${primary.city}, ${primary.region}).`,
+        ];
+        if (asksPrice || (!asksRooms && !asksAmen && !asksWhere && !asksPay)) {
+          lines.push(`• Bei kamili: TZS ${pricePair.tzs.toLocaleString()} (~USD $${pricePair.usd}) kwa ${unitSw}.`);
+        }
+        if (asksRooms || availUnits.length > 0) {
+          lines.push(
+            unitSnippet
+              ? `• Vyumba & Ghorofa:${unitSnippet}`
+              : `• Ukubwa: ${primary.bedrooms ?? '-'} vyumba vya kulala, ${primary.bathrooms ?? '-'} bafu (hadi wageni ${primary.maxGuests ?? 2}).`
+          );
+        }
+        if (asksAmen || amen) {
+          lines.push(`• Huduma zilizopo: ${amen || 'Maji, Ulinzi & huduma za msingi'}.`);
+        }
+        if (asksWhere || primary.address) {
+          lines.push(`• Mahali: ${primary.address ?? `${primary.city}, ${primary.region}`}.`);
+        }
+        if (asksPay) {
+          lines.push(`• Malipo: Tunapokea AzamPay, M-Pesa, Tigo Pesa, Airtel Money, Kadi, na Cash moja kwa moja kupitia NyumbaLink.`);
+        }
+        if (agentConfig.customInstructions?.trim()) {
+          lines.push(`• Taarifa ya ziada: ${agentConfig.customInstructions.trim()}`);
+        }
+        lines.push(
+          `Weka nafasi moja kwa moja kwenye NyumbaLink${owner.phone ? ` au tupigie/WhatsApp: ${owner.phone}` : ''}. Karibu sana!`
+        );
+        reply = lines.join('\n');
       } else {
-        reply =
-          `Hello ${params.customerName ?? 'Guest'}! Thank you for inquiring about *${primary.title}* in ${primary.city}, ${primary.region}.\n` +
-          `• Rate: TZS ${pricePair.tzs.toLocaleString()} (~USD $${pricePair.usd}) per ${primary.priceUnit}\n` +
-          (primary.address ? `• Address: ${primary.address}\n` : '') +
-          (amen ? `• Amenities: ${amen}\n` : '') +
-          (unitSnippet ? `• Availability:${unitSnippet}\n` : '') +
-          `You can book directly on NyumbaLink${owner.phone ? ` or reach us on ${owner.phone}` : ''}. Looking forward to hosting you!`;
+        const lines: string[] = [
+          `Hello ${params.customerName ?? 'Guest'}! Thank you for asking about *${primary.title}* in ${primary.city}, ${primary.region}.`,
+        ];
+        if (asksPrice || (!asksRooms && !asksAmen && !asksWhere && !asksPay)) {
+          lines.push(`• Exact Rate: TZS ${pricePair.tzs.toLocaleString()} (~USD $${pricePair.usd}) per ${primary.priceUnit}.`);
+        }
+        if (asksRooms || availUnits.length > 0) {
+          lines.push(
+            unitSnippet
+              ? `• Rooms & Floors:${unitSnippet}`
+              : `• Layout: ${primary.bedrooms ?? '-'} bedroom(s), ${primary.bathrooms ?? '-'} bathroom(s) (up to ${primary.maxGuests ?? 2} guests).`
+          );
+        }
+        if (asksAmen || amen) {
+          lines.push(`• Amenities: ${amen || 'Water, Security & essentials'}.`);
+        }
+        if (asksWhere || primary.address) {
+          lines.push(`• Location: ${primary.address ?? `${primary.city}, ${primary.region}`}.`);
+        }
+        if (asksPay) {
+          lines.push(`• Payments: We accept AzamPay, M-Pesa, Tigo Pesa, Airtel Money, Card, and Cash directly on NyumbaLink.`);
+        }
+        if (agentConfig.customInstructions?.trim()) {
+          lines.push(`• Host Note: ${agentConfig.customInstructions.trim()}`);
+        }
+        lines.push(
+          `You can book directly on NyumbaLink with zero broker fees${owner.phone ? ` or call/WhatsApp us at ${owner.phone}` : ''}.`
+        );
+        reply = lines.join('\n');
       }
     }
   }
