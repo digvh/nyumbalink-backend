@@ -27,6 +27,8 @@ const buildUserResponse = (user: {
   avatarUrl: string | null;
   phoneVerified: boolean;
   idVerificationStatus: string;
+  preferredLanguage?: string;
+  preferredCurrency?: string;
 }) => ({
   id: user.id,
   phone: user.phone,
@@ -36,6 +38,8 @@ const buildUserResponse = (user: {
   avatarUrl: user.avatarUrl,
   phoneVerified: user.phoneVerified,
   idVerificationStatus: user.idVerificationStatus,
+  preferredLanguage: user.preferredLanguage ?? 'sw',
+  preferredCurrency: user.preferredCurrency ?? 'TZS',
 });
 
 // ------------------------------------------------------------------
@@ -216,6 +220,83 @@ export const refresh = async (req: Request, res: Response): Promise<void> => {
 
   const tokens = issueTokens(user.id, user.role);
   res.json({ success: true, data: tokens });
+};
+
+// ------------------------------------------------------------------
+// PUT /api/auth/profile
+// ------------------------------------------------------------------
+export const updateProfile = async (req: Request, res: Response): Promise<void> => {
+  if (!req.user) throw new AppError('Authentication required', 401);
+
+  const { name, phone: rawPhone, email, avatarUrl, preferredLanguage, preferredCurrency } =
+    req.body as {
+      name?: string;
+      phone?: string;
+      email?: string;
+      avatarUrl?: string;
+      preferredLanguage?: 'en' | 'sw';
+      preferredCurrency?: 'TZS' | 'USD';
+    };
+
+  const current = await prisma.user.findUnique({ where: { id: req.user.id } });
+  if (!current) throw new AppError('User not found', 404);
+
+  const data: Record<string, unknown> = {};
+
+  if (typeof name === 'string') {
+    data.name = name.trim();
+  }
+
+  if (typeof rawPhone === 'string' && rawPhone.trim().length > 0) {
+    const normalizedPhone = normalizeTanzaniaPhone(rawPhone);
+    if (!isValidTanzaniaPhone(normalizedPhone)) {
+      throw new AppError('Invalid Tanzanian phone number', 400);
+    }
+    if (normalizedPhone !== current.phone) {
+      const taken = await prisma.user.findUnique({ where: { phone: normalizedPhone } });
+      if (taken && taken.id !== current.id) {
+        throw new AppError('This phone number is already used by another account', 409);
+      }
+      data.phone = normalizedPhone;
+      data.phoneVerified = false;
+    }
+  }
+
+  if (typeof email === 'string') {
+    const cleanEmail = email.trim().toLowerCase();
+    if (cleanEmail.length === 0) {
+      data.email = null;
+    } else if (cleanEmail !== current.email) {
+      const taken = await prisma.user.findUnique({ where: { email: cleanEmail } });
+      if (taken && taken.id !== current.id) {
+        throw new AppError('This email is already used by another account', 409);
+      }
+      data.email = cleanEmail;
+    }
+  }
+
+  if (typeof avatarUrl === 'string') {
+    data.avatarUrl = avatarUrl.trim().length > 0 ? avatarUrl.trim() : null;
+  }
+
+  if (preferredLanguage) {
+    data.preferredLanguage = preferredLanguage;
+  }
+
+  if (preferredCurrency) {
+    data.preferredCurrency = preferredCurrency;
+  }
+
+  const updated = await prisma.user.update({
+    where: { id: current.id },
+    data,
+  });
+
+  res.json({
+    success: true,
+    message: 'Profile settings saved',
+    data: { user: buildUserResponse(updated) },
+  });
 };
 
 // ------------------------------------------------------------------

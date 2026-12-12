@@ -30,6 +30,8 @@ const buildUserResponse = (user: {
   avatarUrl: string | null;
   phoneVerified: boolean;
   idVerificationStatus: string;
+  preferredLanguage?: string;
+  preferredCurrency?: string;
 }) => ({
   id: user.id,
   phone: user.phone,
@@ -39,6 +41,8 @@ const buildUserResponse = (user: {
   avatarUrl: user.avatarUrl,
   phoneVerified: user.phoneVerified,
   idVerificationStatus: user.idVerificationStatus,
+  preferredLanguage: user.preferredLanguage ?? 'sw',
+  preferredCurrency: user.preferredCurrency ?? 'TZS',
 });
 
 // ------------------------------------------------------------------
@@ -188,6 +192,45 @@ export const setPassword = async (
     success: true,
     message: 'Password set. You can now log in with email/phone and password.',
     data: { user: buildUserResponse(user) },
+  });
+};
+
+// ------------------------------------------------------------------
+// PUT /api/auth/change-password  (protected)
+// ------------------------------------------------------------------
+export const changePassword = async (
+  req: Request,
+  res: Response
+): Promise<void> => {
+  if (!req.user) throw new AppError('Authentication required', 401);
+
+  const { currentPassword, newPassword } = req.body as {
+    currentPassword?: string;
+    newPassword: string;
+  };
+
+  const user = await prisma.user.findUnique({ where: { id: req.user.id } });
+  if (!user) throw new AppError('User not found', 404);
+
+  if (user.passwordHash) {
+    if (!currentPassword) {
+      throw new AppError('Current password is required', 400);
+    }
+    const valid = await bcrypt.compare(currentPassword, user.passwordHash);
+    if (!valid) {
+      throw new AppError('Current password is incorrect', 400);
+    }
+  }
+
+  const passwordHash = await bcrypt.hash(newPassword, BCRYPT_ROUNDS);
+  await prisma.user.update({
+    where: { id: user.id },
+    data: { passwordHash },
+  });
+
+  res.json({
+    success: true,
+    message: 'Password updated successfully.',
   });
 };
 

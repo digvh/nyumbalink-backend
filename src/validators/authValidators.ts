@@ -39,6 +39,22 @@ export const refreshTokenSchema = z.object({
   }),
 });
 
+export const updateProfileSchema = z.object({
+  body: z.object({
+    name: z.string().trim().min(2, 'Name must be at least 2 characters').max(80).optional(),
+    phone: z
+      .string()
+      .trim()
+      .regex(phoneRegex, 'Enter a valid Tanzanian phone number (e.g. 0712345678)')
+      .optional(),
+    email: z.string().trim().email('Invalid email').optional().or(z.literal('')),
+    avatarUrl: z.string().trim().url('Invalid avatar URL').optional().or(z.literal('')),
+    preferredLanguage: z.enum(['en', 'sw']).optional(),
+    preferredCurrency: z.enum(['TZS', 'USD']).optional(),
+  }),
+});
+
 export type RegisterInput = z.infer<typeof registerSchema>['body'];
 export type RequestOtpInput = z.infer<typeof requestOtpSchema>['body'];
 export type VerifyOtpInput = z.infer<typeof verifyOtpSchema>['body'];
+export type UpdateProfileInput = z.infer<typeof updateProfileSchema>['body'];

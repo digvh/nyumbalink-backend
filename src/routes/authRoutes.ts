@@ -9,11 +9,13 @@ import {
   me,
   refresh,
   becomeOwner,
+  updateProfile,
 } from '../controllers/authController';
 import {
   registerWithPassword,
   loginWithPassword,
   setPassword,
+  changePassword,
   linkedMethods,
 } from '../controllers/passwordController';
 import { googleCallback, unlinkGoogle } from '../controllers/googleController';
@@ -30,11 +32,13 @@ import {
   requestOtpSchema,
   verifyOtpSchema,
   refreshTokenSchema,
+  updateProfileSchema,
 } from '../validators/authValidators';
 import {
   passwordRegisterSchema,
   passwordLoginSchema,
   setPasswordSchema,
+  changePasswordSchema,
 } from '../validators/passwordValidators';
 import { ownerRequestSchema } from '../validators/ownerRequestValidators';
 
@@ -62,6 +66,12 @@ authRouter.post(
   requireAuth,
   validate(setPasswordSchema),
   asyncHandler(setPassword)
+);
+authRouter.put(
+  '/change-password',
+  requireAuth,
+  validate(changePasswordSchema),
+  asyncHandler(changePassword)
 );
 
 // ---------- Google OAuth ----------
@@ -101,5 +111,6 @@ authRouter.get('/owner-request', requireAuth, asyncHandler(getOwnerRequest));
 // ---------- Common ----------
 authRouter.post('/refresh', validate(refreshTokenSchema), asyncHandler(refresh));
 authRouter.get('/me', requireAuth, asyncHandler(me));
+authRouter.put('/profile', requireAuth, validate(updateProfileSchema), asyncHandler(updateProfile));
 authRouter.get('/linked-methods', requireAuth, asyncHandler(linkedMethods));
 authRouter.post('/become-owner', requireAuth, asyncHandler(becomeOwner));
