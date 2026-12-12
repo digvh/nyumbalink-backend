@@ -180,12 +180,21 @@ export const ensurePlatformDefaults = async (): Promise<void> => {
     const providers = [
       {
         provider: 'AZAMPAY' as const,
-        displayName: 'AzamPay (M-Pesa, Mixx by Yas, Airtel, Halopesa, Card)',
+        displayName: 'AzamPay (Tanzania: M-Pesa, Mixx by Yas, Airtel, Halopesa)',
         isEnabled: true,
         isDefault: true,
         mode: 'sandbox',
         supportedMethods: ['Mpesa', 'TigoPesa', 'AirtelMoney', 'Halopesa', 'Azampesa'],
         sortOrder: 1,
+      },
+      {
+        provider: 'PESAPAL' as const,
+        displayName: 'Pesapal (International: Visa, Mastercard & Foreign Cards)',
+        isEnabled: true,
+        isDefault: false,
+        mode: 'sandbox',
+        supportedMethods: ['Visa', 'Mastercard', 'Amex', 'Pesapal'],
+        sortOrder: 2,
       },
       {
         provider: 'CASH' as const,
@@ -194,7 +203,7 @@ export const ensurePlatformDefaults = async (): Promise<void> => {
         isDefault: false,
         mode: 'live',
         supportedMethods: ['Cash'],
-        sortOrder: 2,
+        sortOrder: 3,
       },
       {
         provider: 'MPESA' as const,
@@ -203,7 +212,7 @@ export const ensurePlatformDefaults = async (): Promise<void> => {
         isDefault: false,
         mode: 'sandbox',
         supportedMethods: ['MPESA'],
-        sortOrder: 3,
+        sortOrder: 4,
       },
     ];
 

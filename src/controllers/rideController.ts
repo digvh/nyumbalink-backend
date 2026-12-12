@@ -558,11 +558,18 @@ export const payForRide = async (req: Request, res: Response): Promise<void> => 
   if (!ride) throw new AppError('Ride not found', 404);
   if (ride.riderId !== req.user.id) throw new AppError('Forbidden', 403);
 
+  const payerUser = await prisma.user.findUnique({
+    where: { id: req.user.id },
+    select: { email: true, phone: true },
+  });
+
   const amount = Number(ride.finalFare ?? ride.estimatedFare);
   const result = await initiateProviderCollection(provider, {
     amount,
     currency: ride.currency,
-    phoneNumber: phone || req.user.phone || '',
+    phoneNumber: phone || payerUser?.phone || req.user.phone || '',
+    email: payerUser?.email ?? undefined,
+    description: `NyumbaRide ${ride.pickupAddress} to ${ride.dropoffAddress}`,
     externalId: `RIDE_${ride.id}`,
     method,
   });

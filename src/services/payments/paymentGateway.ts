@@ -1,6 +1,7 @@
 import { PaymentProvider } from '@prisma/client';
 import { prisma } from '../../config/database';
 import { azampayAdapter } from './azampayAdapter';
+import { pesapalAdapter } from './pesapalAdapter';
 import { CollectionRequest, CollectionResponse } from './types';
 
 export const getEnabledPaymentProviders = async () => {
@@ -36,6 +37,10 @@ export const initiateProviderCollection = async (
 
   if (provider === 'AZAMPAY') {
     return azampayAdapter.initiateCollection({ ...req, mode });
+  }
+
+  if (provider === 'PESAPAL') {
+    return pesapalAdapter.initiateCollection({ ...req, mode });
   }
 
   if (provider === 'CASH') {

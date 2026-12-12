@@ -49,6 +49,8 @@ const providerComingSoonMessage = (provider: PaymentProvider): string => {
       return 'Card payments are coming soon. Please check back later.';
     case 'AZAMPAY':
       return 'AzamPay payments are coming soon. Please check back later.';
+    case 'PESAPAL':
+      return 'Pesapal international Visa/Mastercard payments are coming soon. Please check back later.';
     case 'CASH':
       return 'Pay cash directly.';
     default:
@@ -603,4 +605,160 @@ export const azampayCallback = async (
   }
 
   res.json({ success: true });
+};
+
+// ------------------------------------------------------------------
+// POST /api/payments/pesapal/initiate — international Visa/Mastercard checkout
+// ------------------------------------------------------------------
+export const initiatePesapal = async (
+  req: Request,
+  res: Response
+): Promise<void> => {
+  if (!req.user) throw new AppError('Authentication required', 401);
+  const { targetType, targetId, email, phone } = req.body as {
+    targetType: 'BOOKING' | 'RIDE';
+    targetId: string;
+    email?: string;
+    phone?: string;
+  };
+
+  if (!targetType || !targetId) {
+    throw new AppError('targetType and targetId are required', 400);
+  }
+
+  const payer = await prisma.user.findUnique({
+    where: { id: req.user.id },
+    select: { email: true, phone: true },
+  });
+  const payerEmail = email?.trim() || payer?.email || 'guest@nyumbalink.co.tz';
+  const payerPhone = phone?.trim() || payer?.phone || '';
+
+  if (targetType === 'BOOKING') {
+    const booking = await prisma.booking.findUnique({
+      where: { id: targetId },
+      include: { listing: { select: { title: true } } },
+    });
+    if (!booking) throw new AppError('Booking not found', 404);
+    if (booking.guestId !== req.user.id) throw new AppError('Forbidden', 403);
+
+    const externalId = `BOOKING_${booking.id}`;
+    const result = await initiateProviderCollection('PESAPAL', {
+      amount: Number(booking.totalPrice),
+      currency: booking.currency,
+      phoneNumber: payerPhone,
+      email: payerEmail,
+      description: `NyumbaLink Booking — ${booking.listing.title}`,
+      externalId,
+    });
+
+    const payment = await prisma.payment.upsert({
+      where: { bookingId: booking.id },
+      update: {
+        provider: 'PESAPAL',
+        status: result.status === 'FAILED' ? 'FAILED' : 'PENDING',
+        providerRef: result.providerRef ?? externalId,
+        phoneNumber: payerPhone || null,
+      },
+      create: {
+        bookingId: booking.id,
+        userId: req.user.id,
+        amount: booking.totalPrice,
+        currency: booking.currency,
+        provider: 'PESAPAL',
+        status: result.status === 'FAILED' ? 'FAILED' : 'PENDING',
+        providerRef: result.providerRef ?? externalId,
+        phoneNumber: payerPhone || null,
+      },
+    });
+
+    res.json({
+      success: result.status !== 'FAILED',
+      message: result.message,
+      data: {
+        status: result.status,
+        providerRef: result.providerRef,
+        redirectUrl: result.redirectUrl,
+        payment: serializePayment(payment),
+      },
+    });
+    return;
+  }
+
+  // targetType === 'RIDE'
+  const ride = await prisma.ride.findUnique({ where: { id: targetId } });
+  if (!ride) throw new AppError('Ride not found', 404);
+  if (ride.riderId !== req.user.id) throw new AppError('Forbidden', 403);
+
+  const fare = Number(ride.finalFare ?? ride.estimatedFare);
+  const externalId = `RIDE_${ride.id}`;
+  const result = await initiateProviderCollection('PESAPAL', {
+    amount: fare,
+    currency: ride.currency,
+    phoneNumber: payerPhone,
+    email: payerEmail,
+    description: `NyumbaRide ${ride.pickupAddress} to ${ride.dropoffAddress}`,
+    externalId,
+  });
+
+  await prisma.ride.update({
+    where: { id: ride.id },
+    data: {
+      paymentProvider: 'PESAPAL',
+      providerRef: result.providerRef ?? externalId,
+    },
+  });
+
+  res.json({
+    success: result.status !== 'FAILED',
+    message: result.message,
+    data: {
+      status: result.status,
+      providerRef: result.providerRef,
+      redirectUrl: result.redirectUrl,
+    },
+  });
+};
+
+// ------------------------------------------------------------------
+// GET / POST /api/payments/pesapal-ipn — Pesapal webhook / IPN handler
+// ------------------------------------------------------------------
+export const pesapalIpn = async (req: Request, res: Response): Promise<void> => {
+  const merchantRef = String(
+    req.query.OrderMerchantReference ?? req.body?.OrderMerchantReference ?? ''
+  );
+  const trackingId = String(
+    req.query.OrderTrackingId ?? req.body?.OrderTrackingId ?? ''
+  );
+
+  if (merchantRef.startsWith('BOOKING_')) {
+    const bookingId = merchantRef.replace('BOOKING_', '');
+    const existing = await prisma.payment.findUnique({ where: { bookingId } });
+    if (existing && existing.status !== 'SUCCESS' && trackingId) {
+      await prisma.$transaction(async (tx) => {
+        await tx.payment.update({
+          where: { id: existing.id },
+          data: { status: 'SUCCESS', providerRef: trackingId },
+        });
+        await tx.booking.update({
+          where: { id: bookingId },
+          data: { status: 'PAID' },
+        });
+      });
+    }
+  } else if (merchantRef.startsWith('RIDE_') && trackingId) {
+    const rideId = merchantRef.replace('RIDE_', '');
+    const ride = await prisma.ride.findUnique({ where: { id: rideId } });
+    if (ride && ride.paymentStatus !== 'SUCCESS') {
+      await prisma.ride.update({
+        where: { id: rideId },
+        data: {
+          paymentStatus: 'SUCCESS',
+          status: ride.status === 'COMPLETED' ? 'PAID' : ride.status,
+          providerRef: trackingId,
+        },
+      });
+    }
+  }
+
+  res.json({ orderNotificationType: 'IPNCHANGE', orderTrackingId: trackingId, status: 200 });
 };

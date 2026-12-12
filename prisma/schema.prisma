@@ -53,6 +53,7 @@ enum PaymentProvider {
   AIRTEL_MONEY
   CARD
   AZAMPAY
+  PESAPAL
   CASH
 }
 

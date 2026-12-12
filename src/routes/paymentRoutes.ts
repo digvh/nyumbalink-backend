@@ -9,6 +9,8 @@ import {
   listActivePaymentProviders,
   initiateAzamPay,
   azampayCallback,
+  initiatePesapal,
+  pesapalIpn,
 } from '../controllers/paymentController';
 import { asyncHandler } from '../middleware/errorHandler';
 import { validate } from '../middleware/validate';
@@ -17,15 +19,18 @@ import { initiatePaymentSchema } from '../validators/paymentValidators';
 
 export const paymentRouter = Router();
 
-// Public — AzamPay & Safaricom webhooks
+// Public — AzamPay, Pesapal & Safaricom webhooks
 paymentRouter.post('/azampay/callback', asyncHandler(azampayCallback));
+paymentRouter.get('/pesapal-ipn', asyncHandler(pesapalIpn));
+paymentRouter.post('/pesapal-ipn', asyncHandler(pesapalIpn));
 paymentRouter.post('/mpesa/callback', asyncHandler(mpesaCallback));
 
 // Active payment providers configured by Super Admin
 paymentRouter.get('/providers', asyncHandler(listActivePaymentProviders));
 
-// Initiate AzamPay payment
+// Initiate AzamPay / Pesapal payments
 paymentRouter.post('/azampay/initiate', requireAuth, asyncHandler(initiateAzamPay));
+paymentRouter.post('/pesapal/initiate', requireAuth, asyncHandler(initiatePesapal));
 
 // Dev-only simulate
 paymentRouter.post(

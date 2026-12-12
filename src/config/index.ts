@@ -81,6 +81,13 @@ export const config = {
     clientSecret: optional('AZAMPAY_CLIENT_SECRET'),
   },
 
+  pesapal: {
+    consumerKey: optional('PESAPAL_CONSUMER_KEY'),
+    consumerSecret: optional('PESAPAL_CONSUMER_SECRET'),
+    ipnId: optional('PESAPAL_IPN_ID'),
+    callbackUrl: optional('PESAPAL_CALLBACK_URL'),
+  },
+
   routing: {
     orsApiKey: optional('ORS_API_KEY'),
   },
@@ -105,6 +112,9 @@ export const serviceStatus = {
     config.azampay.appName &&
       config.azampay.clientId &&
       config.azampay.clientSecret
+  ),
+  pesapal: Boolean(
+    config.pesapal.consumerKey && config.pesapal.consumerSecret
   ),
   gemini: Boolean(config.gemini.apiKey),
   sms: Boolean(config.africastalking.username && config.africastalking.apiKey),
