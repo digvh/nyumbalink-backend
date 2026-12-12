@@ -3,7 +3,7 @@ import { Prisma, ListingCategory, Currency } from '@prisma/client';
 import { prisma } from '../config/database';
 import { AppError } from '../middleware/errorHandler';
 import { searchQuerySchema, nearbyQuerySchema } from '../validators/searchValidators';
-import { geocodePlace, reverseGeocodeCoords } from '../services/routingService';
+import { geocodePlace, reverseGeocodeCoords, suggestTanzaniaPlaces } from '../services/routingService';
 
 // ------------------------------------------------------------------
 // Haversine SQL helper
@@ -346,6 +346,51 @@ export const categoryStats = async (_req: Request, res: Response): Promise<void>
         count: countMap.get(c) ?? 0,
       })),
     },
+  });
+};
+
+// ------------------------------------------------------------------
+// GET /api/search/places?q=...&city=...
+// ------------------------------------------------------------------
+export const placeSuggestions = async (req: Request, res: Response): Promise<void> => {
+  const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  const city = typeof req.query.city === 'string' ? req.query.city.trim() : undefined;
+
+  if (!q || q.length < 2) {
+    res.json({ success: true, data: { places: [] } });
+    return;
+  }
+
+  const [places, listings] = await Promise.all([
+    suggestTanzaniaPlaces(q, city),
+    prisma.listing.findMany({
+      where: {
+        isActive: true,
+        latitude: { not: null },
+        longitude: { not: null },
+        OR: [
+          { title: { contains: q, mode: 'insensitive' } },
+          { address: { contains: q, mode: 'insensitive' } },
+          { city: { contains: q, mode: 'insensitive' } },
+        ],
+      },
+      select: { title: true, city: true, latitude: true, longitude: true },
+      take: 3,
+    }),
+  ]);
+
+  const listingPlaces = listings
+    .filter((l) => l.latitude != null && l.longitude != null)
+    .map((l) => ({
+      label: `${l.title} (${l.city})`,
+      lat: l.latitude as number,
+      lng: l.longitude as number,
+      source: 'listing' as const,
+    }));
+
+  res.json({
+    success: true,
+    data: { places: [...listingPlaces, ...places].slice(0, 8) },
   });
 };
 

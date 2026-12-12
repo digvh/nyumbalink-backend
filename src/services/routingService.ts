@@ -291,3 +291,74 @@ export const geocodePlace = async (
 
   return null;
 };
+
+export interface PlaceSuggestion {
+  label: string;
+  lat: number;
+  lng: number;
+  source: 'hub' | 'osm';
+}
+
+export const suggestTanzaniaPlaces = async (
+  query: string,
+  cityHint?: string
+): Promise<PlaceSuggestion[]> => {
+  const lower = query.toLowerCase().trim();
+  const tokens = tokenize(query);
+  const results: PlaceSuggestion[] = [];
+  const seen = new Set<string>();
+
+  const pushUnique = (item: PlaceSuggestion) => {
+    const key = `${item.label.toLowerCase()}|${item.lat.toFixed(3)}|${item.lng.toFixed(3)}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      results.push(item);
+    }
+  };
+
+  for (const p of KNOWN_TANZANIA_PLACES) {
+    if (
+      p.keywords.some((k) => k.includes(lower) || lower.includes(k)) ||
+      p.name.toLowerCase().includes(lower) ||
+      (tokens.length > 0 &&
+        fuzzyHas(tokens, p.keywords.filter((k) => !k.includes(' ')), { allowPrefixFrom: 3 }))
+    ) {
+      pushUnique({ label: p.name, lat: p.lat, lng: p.lng, source: 'hub' });
+    }
+  }
+
+  try {
+    const q = encodeURIComponent(
+      lower.includes('tanzania')
+        ? query
+        : `${query}${cityHint && cityHint !== 'Tanzania' ? `, ${cityHint}` : ''}, Tanzania`
+    );
+    const res = await fetch(
+      `https://nominatim.openstreetmap.org/search?format=json&limit=5&countrycodes=tz&q=${q}`,
+      {
+        headers: { 'User-Agent': 'NyumbaLink-Tanzania/1.0' },
+        signal: AbortSignal.timeout(4500),
+      }
+    );
+    if (res.ok) {
+      const arr = (await res.json()) as Array<{
+        display_name: string;
+        lat: string;
+        lon: string;
+      }>;
+      for (const item of arr) {
+        const shortLabel = item.display_name.split(',').slice(0, 3).join(',').trim();
+        pushUnique({
+          label: shortLabel || item.display_name,
+          lat: parseFloat(item.lat),
+          lng: parseFloat(item.lon),
+          source: 'osm',
+        });
+      }
+    }
+  } catch {
+    // keep known hubs if Nominatim times out
+  }
+
+  return results.slice(0, 6);
+};
