@@ -10,6 +10,7 @@ export const createBookingSchema = z.object({
   body: z
     .object({
       listingId: z.string().trim().min(1, 'listingId is required'),
+      unitId: z.string().trim().optional(),
       checkIn: isoDate,
       checkOut: isoDate,
       guests: z.coerce.number().int().positive().max(200).optional(),

@@ -234,6 +234,65 @@ export const ensurePlatformDefaults = async (): Promise<void> => {
       });
     }
 
+    // 5. Ensure multi-floor 3D BuildingUnits for Hotels, Lodges, and Self-Contained Rooms
+    const multiRoomListings = await prisma.listing.findMany({
+      where: {
+        category: { in: ['HOTEL', 'LODGE', 'SELF_CONTAINED_ROOM'] },
+        units: { none: {} },
+      },
+      select: {
+        id: true,
+        category: true,
+        price: true,
+        currency: true,
+        bedrooms: true,
+        bathrooms: true,
+        amenities: true,
+      },
+    });
+
+    const viewCycle = ['MOUNTAIN', 'SEA', 'GARDEN', 'CITY'];
+    for (const lst of multiRoomListings) {
+      const floors = lst.category === 'LODGE' ? 2 : 3;
+      const unitsPerFloor = 4;
+      const basePrice = Number(lst.price);
+      const rows = [];
+
+      for (let f = 0; f < floors; f++) {
+        for (let u = 1; u <= unitsPerFloor; u++) {
+          const unitNumber = f === 0 ? `G0${u}` : `${f}0${u}`;
+          const viewType = viewCycle[(f + u) % viewCycle.length];
+          const floorPremium = Math.round(basePrice * f * 0.06);
+          const isOccupied = f === 0 && u === 2;
+          rows.push({
+            listingId: lst.id,
+            floorNumber: f,
+            unitNumber,
+            label:
+              lst.category === 'SELF_CONTAINED_ROOM'
+                ? `Chumba ${unitNumber} (${f === 0 ? 'Ground' : `Floor ${f}`})`
+                : `${viewType.charAt(0) + viewType.slice(1).toLowerCase()} View ${unitNumber}`,
+            viewType,
+            price: basePrice + floorPremium,
+            currency: lst.currency,
+            bedrooms: lst.bedrooms ?? 1,
+            bathrooms: lst.bathrooms ?? 1,
+            hasElevator: floors >= 3,
+            hasBalcony: f > 0,
+            hasAc: true,
+            amenities: lst.amenities ?? ['WiFi', 'Security', 'Water'],
+            status: (isOccupied ? 'OCCUPIED' : 'AVAILABLE') as 'OCCUPIED' | 'AVAILABLE',
+          });
+        }
+      }
+
+      await prisma.buildingUnit.createMany({ data: rows, skipDuplicates: true });
+      await prisma.listing.update({
+        where: { id: lst.id },
+        data: { totalFloors: floors },
+      });
+    }
+
     defaultsEnsured = true;
     logger.info('✅ Platform defaults (Super Admin, Arusha fares, AzamPay) ensured');
   } catch (err) {

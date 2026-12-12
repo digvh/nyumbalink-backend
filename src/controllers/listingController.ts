@@ -161,6 +161,7 @@ export const getListing = async (req: Request, res: Response): Promise<void> => 
     where: { id: req.params.id },
     include: {
       photos: { orderBy: { order: 'asc' } },
+      units: { orderBy: [{ floorNumber: 'asc' }, { unitNumber: 'asc' }] },
       owner: {
         select: { id: true, name: true, avatarUrl: true, phoneVerified: true },
       },
@@ -179,7 +180,12 @@ export const getListing = async (req: Request, res: Response): Promise<void> => 
 
   res.json({
     success: true,
-    data: { listing: serializeListing(listing) },
+    data: {
+      listing: {
+        ...serializeListing(listing),
+        units: listing.units.map((u) => ({ ...u, price: Number(u.price) })),
+      },
+    },
   });
 };
 

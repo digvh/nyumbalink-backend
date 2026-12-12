@@ -40,9 +40,24 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
     throw new AppError(`This listing allows at most ${listing.maxGuests} guests`, 400);
   }
 
+  let selectedUnit: { id: string; floorNumber: number; unitNumber: string; price: Prisma.Decimal; status: string } | null = null;
+  if (data.unitId) {
+    selectedUnit = await prisma.buildingUnit.findFirst({
+      where: { id: data.unitId, listingId: listing.id },
+      select: { id: true, floorNumber: true, unitNumber: true, price: true, status: true },
+    });
+    if (!selectedUnit) {
+      throw new AppError('Selected room/unit was not found in this building', 404);
+    }
+    if (selectedUnit.status === 'MAINTENANCE') {
+      throw new AppError('This room is currently under maintenance', 400);
+    }
+  }
+
   const overlap = await prisma.booking.findFirst({
     where: {
       listingId: listing.id,
+      ...(selectedUnit ? { unitId: selectedUnit.id } : {}),
       status: { in: BLOCKING_STATUSES },
       AND: [
         { checkIn: { lt: data.checkOut } },
@@ -52,18 +67,26 @@ export const createBooking = async (req: Request, res: Response): Promise<void> 
   });
   if (overlap) {
     throw new AppError(
-      'This listing is already booked for one or more of your dates',
+      selectedUnit
+        ? `Room ${selectedUnit.unitNumber} is already booked for those dates`
+        : 'This listing is already booked for one or more of your dates',
       409
     );
   }
 
   const nights = nightsBetween(data.checkIn, data.checkOut);
-  const totalPrice = new Prisma.Decimal(listing.price).mul(nights);
+  const unitPrice = selectedUnit ? selectedUnit.price : listing.price;
+  const totalPrice = new Prisma.Decimal(unitPrice).mul(nights);
+  const floorLabel = selectedUnit
+    ? `${selectedUnit.floorNumber === 0 ? 'Ground Floor' : `Floor ${selectedUnit.floorNumber}`} · Room ${selectedUnit.unitNumber}`
+    : null;
 
   const booking = await prisma.booking.create({
     data: {
       listingId: listing.id,
       guestId: req.user.id,
+      unitId: selectedUnit?.id ?? null,
+      unitLabel: floorLabel,
       checkIn: data.checkIn,
       checkOut: data.checkOut,
       guests: data.guests ?? 1,

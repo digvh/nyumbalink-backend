@@ -13,6 +13,13 @@ import {
   reorderListingPhotos,
 } from '../controllers/photoController';
 import { listingAvailability } from '../controllers/bookingController';
+import {
+  listListingUnits,
+  createListingUnit,
+  generateBuildingLayout,
+  updateListingUnit,
+  deleteListingUnit,
+} from '../controllers/unitController';
 import { listListingReviews } from '../controllers/reviewController';
 import { asyncHandler } from '../middleware/errorHandler';
 import { validate } from '../middleware/validate';
@@ -73,3 +80,20 @@ listingRouter.put(
   requireAuth,
   asyncHandler(reorderListingPhotos)
 );
+
+// ----- 3D Building Units (Floors & Rooms) -----
+listingRouter.get('/:id/units', asyncHandler(listListingUnits));
+listingRouter.post(
+  '/:id/units',
+  requireAuth,
+  requireRole('OWNER', 'ADMIN'),
+  asyncHandler(createListingUnit)
+);
+listingRouter.post(
+  '/:id/units/generate',
+  requireAuth,
+  requireRole('OWNER', 'ADMIN'),
+  asyncHandler(generateBuildingLayout)
+);
+listingRouter.put('/units/:unitId', requireAuth, asyncHandler(updateListingUnit));
+listingRouter.delete('/units/:unitId', requireAuth, asyncHandler(deleteListingUnit));

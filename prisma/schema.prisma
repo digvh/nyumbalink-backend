@@ -95,6 +95,12 @@ enum PayoutStatus {
   REJECTED
 }
 
+enum UnitStatus {
+  AVAILABLE
+  OCCUPIED
+  MAINTENANCE
+}
+
 enum PaymentStatus {
   PENDING
   SUCCESS
@@ -188,11 +194,13 @@ model Listing {
   viewCount     Int             @default(0)
   averageRating Float           @default(0)
   reviewCount   Int             @default(0)
+  totalFloors   Int             @default(1)
   createdAt     DateTime        @default(now())
   updatedAt     DateTime        @updatedAt
 
   owner    User           @relation("OwnerListings", fields: [ownerId], references: [id], onDelete: Cascade)
   photos   ListingPhoto[]
+  units    BuildingUnit[]
   bookings Booking[]
   reviews  Review[]
   messages Message[]
@@ -222,6 +230,8 @@ model Booking {
   id         String        @id @default(cuid())
   listingId  String
   guestId    String
+  unitId     String?
+  unitLabel  String?
   checkIn    DateTime
   checkOut   DateTime
   guests     Int           @default(1)
@@ -232,14 +242,44 @@ model Booking {
   createdAt  DateTime      @default(now())
   updatedAt  DateTime      @updatedAt
 
-  listing Listing  @relation(fields: [listingId], references: [id], onDelete: Cascade)
-  guest   User     @relation("GuestBookings", fields: [guestId], references: [id], onDelete: Cascade)
+  listing Listing       @relation(fields: [listingId], references: [id], onDelete: Cascade)
+  guest   User          @relation("GuestBookings", fields: [guestId], references: [id], onDelete: Cascade)
+  unit    BuildingUnit? @relation(fields: [unitId], references: [id], onDelete: SetNull)
   payment Payment?
   review  Review?
 
   @@index([listingId])
   @@index([guestId])
+  @@index([unitId])
   @@index([status])
+}
+
+model BuildingUnit {
+  id          String     @id @default(cuid())
+  listingId   String
+  floorNumber Int        @default(0)
+  unitNumber  String
+  label       String?
+  viewType    String     @default("CITY")
+  price       Decimal    @db.Decimal(12, 2)
+  currency    Currency   @default(TZS)
+  bedrooms    Int        @default(1)
+  bathrooms   Int        @default(1)
+  areaSqm     Float?
+  hasElevator Boolean    @default(false)
+  hasBalcony  Boolean    @default(false)
+  hasAc       Boolean    @default(true)
+  amenities   String[]   @default([])
+  panoramaUrl String?
+  status      UnitStatus @default(AVAILABLE)
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+
+  listing  Listing   @relation(fields: [listingId], references: [id], onDelete: Cascade)
+  bookings Booking[]
+
+  @@unique([listingId, floorNumber, unitNumber])
+  @@index([listingId, floorNumber])
 }
 
 model Payment {
