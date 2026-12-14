@@ -7,12 +7,14 @@ import {
   geocodeLocation,
   reverseGeocodeLocation,
   placeSuggestions,
+  publicPlatformStats,
 } from '../controllers/searchController';
 import { asyncHandler } from '../middleware/errorHandler';
 
 export const searchRouter = Router();
 
 // Order matters — specific paths first
+searchRouter.get('/stats', asyncHandler(publicPlatformStats));
 searchRouter.get('/places', asyncHandler(placeSuggestions));
 searchRouter.get('/geocode', asyncHandler(geocodeLocation));
 searchRouter.get('/reverse-geocode', asyncHandler(reverseGeocodeLocation));

@@ -491,5 +491,29 @@ export const reverseGeocodeLocation = async (req: Request, res: Response): Promi
   });
 };
 
+// ------------------------------------------------------------------
+// GET /api/search/stats  (real live platform counts)
+// ------------------------------------------------------------------
+export const publicPlatformStats = async (_req: Request, res: Response): Promise<void> => {
+  const [properties, verifiedOwners, cityRows] = await Promise.all([
+    prisma.listing.count({ where: { isActive: true } }),
+    prisma.user.count({ where: { isActive: true, idVerificationStatus: 'VERIFIED' } }),
+    prisma.listing.findMany({
+      where: { isActive: true },
+      distinct: ['city'],
+      select: { city: true },
+    }),
+  ]);
+
+  res.json({
+    success: true,
+    data: {
+      properties,
+      verifiedOwners,
+      cities: cityRows.length,
+    },
+  });
+};
+
 // Keep TS happy about unused import in some configs
 void Currency;

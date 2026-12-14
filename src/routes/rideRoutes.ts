@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import {
   listPublicVehicleTypes,
+  getDriverAvailability,
   estimateRide,
   createRide,
   myRides,
@@ -20,6 +21,7 @@ export const rideRouter = Router();
 
 // Public fare estimator & vehicle types so guests and tourists can preview prices
 rideRouter.get('/vehicle-types', asyncHandler(listPublicVehicleTypes));
+rideRouter.get('/availability', asyncHandler(getDriverAvailability));
 rideRouter.post('/estimate', asyncHandler(estimateRide));
 
 // Protected rider & driver routes

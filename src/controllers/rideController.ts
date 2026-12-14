@@ -37,6 +37,32 @@ export const listPublicVehicleTypes = async (
   res.json({ success: true, data: { vehicleTypes } });
 };
 
+export const getDriverAvailability = async (
+  req: Request,
+  res: Response
+): Promise<void> => {
+  const city = String(req.query.city ?? 'Arusha').trim() || 'Arusha';
+  const [onlineDriversCount, approvedDriversCount] = await Promise.all([
+    prisma.driver.count({
+      where: {
+        status: 'VERIFIED',
+        isOnline: true,
+        city: { equals: city, mode: 'insensitive' },
+      },
+    }),
+    prisma.driver.count({
+      where: {
+        status: 'VERIFIED',
+        city: { equals: city, mode: 'insensitive' },
+      },
+    }),
+  ]);
+  res.json({
+    success: true,
+    data: { city, onlineDriversCount, approvedDriversCount },
+  });
+};
+
 export const estimateRide = async (req: Request, res: Response): Promise<void> => {
   const { pickupLat, pickupLng, dropoffLat, dropoffLng, city = 'Arusha' } = req.body as {
     pickupLat: number;
