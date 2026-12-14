@@ -51,6 +51,7 @@ export const updateProfileSchema = z.object({
     avatarUrl: z.string().trim().url('Invalid avatar URL').optional().or(z.literal('')),
     preferredLanguage: z.enum(['en', 'sw']).optional(),
     preferredCurrency: z.enum(['TZS', 'USD']).optional(),
+    preferredAiProvider: z.enum(['AUTO', 'GEMINI', 'OPENAI', 'DEEPSEEK', 'CLAUDE', 'BUILTIN']).optional(),
   }),
 });
 

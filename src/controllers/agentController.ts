@@ -1,24 +1,35 @@
 import { Request, Response } from 'express';
+import type { AiProvider } from '@prisma/client';
 import { prisma } from '../config/database';
 import { AppError } from '../middleware/errorHandler';
 import { runAgentChat } from '../services/agentService';
+import { getPublicAiProviders } from '../services/aiGatewayService';
 import { estimateAllVehicleOptions, resolveCommissionRate } from '../services/ridePricingService';
 import { getIO } from '../utils/ioRegistry';
 import { haversineMeters } from '../services/routingService';
 
+export const listPublicAiProviders = async (_req: Request, res: Response): Promise<void> => {
+  const providers = await getPublicAiProviders();
+  res.json({ success: true, data: { providers } });
+};
+
 export const chatWithAgent = async (req: Request, res: Response): Promise<void> => {
-  const { conversationId, message, guestSessionId, userLat, userLng, cityHint } = req.body as {
+  const { conversationId, message, guestSessionId, userLat, userLng, cityHint, aiProvider } = req.body as {
     conversationId?: string;
     message: string;
     guestSessionId?: string;
     userLat?: number;
     userLng?: number;
     cityHint?: string;
+    aiProvider?: AiProvider;
   };
 
   if (!message || !message.trim()) {
     throw new AppError('Message is required', 400);
   }
+
+  const allowedAi: AiProvider[] = ['AUTO', 'GEMINI', 'OPENAI', 'DEEPSEEK', 'CLAUDE', 'BUILTIN'];
+  const selectedAi = aiProvider && allowedAi.includes(aiProvider) ? aiProvider : undefined;
 
   const result = await runAgentChat({
     userId: req.user?.id,
@@ -28,6 +39,7 @@ export const chatWithAgent = async (req: Request, res: Response): Promise<void> 
     userLat,
     userLng,
     cityHint,
+    aiProvider: selectedAi,
   });
 
   res.json({ success: true, data: result });

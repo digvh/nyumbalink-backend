@@ -1,9 +1,10 @@
 import { Request, Response } from 'express';
 import bcrypt from 'bcryptjs';
-import { CommissionTarget, DriverStatus, PaymentProvider, PayoutStatus } from '@prisma/client';
+import { AiProvider, CommissionTarget, DriverStatus, PaymentProvider, PayoutStatus } from '@prisma/client';
 import { prisma } from '../config/database';
 import { AppError } from '../middleware/errorHandler';
 import { ensurePlatformDefaults } from '../config/seedPlatformDefaults';
+import { hasPlatformKeyForProvider } from '../services/aiGatewayService';
 
 const recordAudit = async (
   actorId: string,
@@ -501,4 +502,52 @@ export const listAuditLogs = async (_req: Request, res: Response): Promise<void>
     },
   });
   res.json({ success: true, data: { logs } });
+};
+
+// ---------------- AI Providers (Multi-AI Controls) ----------------
+export const listAiProvidersAdmin = async (_req: Request, res: Response): Promise<void> => {
+  await ensurePlatformDefaults();
+  const rows = await prisma.aiProviderConfig.findMany({ orderBy: { sortOrder: 'asc' } });
+  const providers = rows.map((r) => ({
+    ...r,
+    hasServerKey: hasPlatformKeyForProvider(r.provider),
+  }));
+  res.json({ success: true, data: { providers } });
+};
+
+export const updateAiProviderAdmin = async (req: Request, res: Response): Promise<void> => {
+  if (!req.user) throw new AppError('Authentication required', 401);
+  const provider = req.params.provider as AiProvider;
+  const { isEnabled, isDefault, modelName, displayName, description } = req.body as {
+    isEnabled?: boolean;
+    isDefault?: boolean;
+    modelName?: string;
+    displayName?: string;
+    description?: string;
+  };
+
+  const prev = await prisma.aiProviderConfig.findUnique({ where: { provider } });
+  if (!prev) throw new AppError('AI provider not found', 404);
+
+  if (isDefault) {
+    await prisma.aiProviderConfig.updateMany({ data: { isDefault: false } });
+  }
+
+  const updated = await prisma.aiProviderConfig.update({
+    where: { provider },
+    data: {
+      ...(isEnabled !== undefined ? { isEnabled } : {}),
+      ...(isDefault !== undefined ? { isDefault } : {}),
+      ...(modelName !== undefined && modelName.trim() ? { modelName: modelName.trim() } : {}),
+      ...(displayName !== undefined && displayName.trim() ? { displayName: displayName.trim() } : {}),
+      ...(description !== undefined ? { description } : {}),
+    },
+  });
+
+  await recordAudit(req.user.id, 'UPDATE_AI_PROVIDER', 'AiProviderConfig', provider, prev, updated);
+  res.json({
+    success: true,
+    message: 'AI provider settings saved',
+    data: { provider: { ...updated, hasServerKey: hasPlatformKeyForProvider(updated.provider) } },
+  });
 };

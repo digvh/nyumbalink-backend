@@ -193,6 +193,7 @@ export const scheduleRemindersForAgreement = async (
 
     const msg = await generatePersonalizedRentMessage(
       {
+        ownerId: agreement.ownerId,
         tenantName: tenant.fullName,
         propertyName: listing.title,
         unitLabel: agreement.unitLabel,
@@ -1013,6 +1014,7 @@ export const regenerateReminderWithAi = async (
   const tone = options.tone ?? existing.tone;
 
   const generated = await generatePersonalizedRentMessage({
+    ownerId: existing.ownerId,
     tenantName: existing.tenant.fullName,
     propertyName: existing.agreement.listing.title,
     unitLabel: existing.agreement.unitLabel,
@@ -1081,6 +1083,7 @@ export const sendManualReminder = async (
 
   if (!messageBody) {
     const generated = await generatePersonalizedRentMessage({
+      ownerId: agreement.ownerId,
       tenantName: agreement.tenant.fullName,
       propertyName: agreement.listing.title,
       unitLabel: agreement.unitLabel,

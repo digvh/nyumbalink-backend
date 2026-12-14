@@ -1,11 +1,13 @@
 import fs from 'fs/promises';
 import path from 'path';
+import type { AiProvider } from '@prisma/client';
 import { prisma } from '../config/database';
 import { config } from '../config';
 import { AppError } from '../middleware/errorHandler';
 import { getIO } from '../utils/ioRegistry';
 import { getTzsPerUsd } from './ridePricingService';
 import { detectLanguageProfile, fuzzyHas, tokenize } from './fuzzyText';
+import { encryptAiApiKey, generateTextWithAi, maskEncryptedKey } from './aiGatewayService';
 
 export type InquiryChannel = 'IN_APP' | 'EMAIL' | 'SMS' | 'WHATSAPP';
 export type PostFrequency = 'ONCE_WEEKLY' | 'TWICE_WEEKLY' | 'THREE_TIMES_WEEKLY';
@@ -63,13 +65,42 @@ const detectSwahili = (text: string): boolean => {
   return detectLanguageProfile(text).isSwahili;
 };
 
+const serializeOwnerAgentConfig = (cfg: {
+  id: string;
+  ownerId: string;
+  autoReplyEnabled: boolean;
+  channels: string[];
+  languageMode: string;
+  customInstructions: string | null;
+  autoRemindMissingPhotos: boolean;
+  preferredAiProvider: AiProvider;
+  byokProvider: AiProvider | null;
+  byokApiKeyEncrypted: string | null;
+  byokModel: string | null;
+  updatedAt: Date;
+}) => ({
+  id: cfg.id,
+  ownerId: cfg.ownerId,
+  autoReplyEnabled: cfg.autoReplyEnabled,
+  channels: cfg.channels,
+  languageMode: cfg.languageMode,
+  customInstructions: cfg.customInstructions,
+  autoRemindMissingPhotos: cfg.autoRemindMissingPhotos,
+  preferredAiProvider: cfg.preferredAiProvider,
+  byokProvider: cfg.byokProvider,
+  byokModel: cfg.byokModel,
+  hasByokKey: Boolean(cfg.byokApiKeyEncrypted),
+  byokKeyMasked: maskEncryptedKey(cfg.byokApiKeyEncrypted),
+  updatedAt: cfg.updatedAt,
+});
+
 // ------------------------------------------------------------------
 // Owner Agent Settings
 // ------------------------------------------------------------------
 export const getOrCreateOwnerAgentConfig = async (ownerId: string) => {
   const existing = await prisma.ownerAgentConfig.findUnique({ where: { ownerId } });
-  if (existing) return existing;
-  return prisma.ownerAgentConfig.create({
+  if (existing) return serializeOwnerAgentConfig(existing);
+  const created = await prisma.ownerAgentConfig.create({
     data: {
       ownerId,
       autoReplyEnabled: false,
@@ -78,6 +109,7 @@ export const getOrCreateOwnerAgentConfig = async (ownerId: string) => {
       autoRemindMissingPhotos: true,
     },
   });
+  return serializeOwnerAgentConfig(created);
 };
 
 export const updateOwnerAgentConfig = async (
@@ -88,10 +120,21 @@ export const updateOwnerAgentConfig = async (
     languageMode?: string;
     customInstructions?: string | null;
     autoRemindMissingPhotos?: boolean;
+    preferredAiProvider?: AiProvider;
+    byokProvider?: AiProvider | null;
+    byokApiKey?: string | null;
+    byokModel?: string | null;
+    clearByokKey?: boolean;
   }
 ) => {
   await getOrCreateOwnerAgentConfig(ownerId);
-  return prisma.ownerAgentConfig.update({
+  const encryptedByok = input.clearByokKey
+    ? null
+    : input.byokApiKey && input.byokApiKey.trim().length >= 8
+    ? encryptAiApiKey(input.byokApiKey.trim())
+    : undefined;
+
+  const updated = await prisma.ownerAgentConfig.update({
     where: { ownerId },
     data: {
       ...(input.autoReplyEnabled !== undefined ? { autoReplyEnabled: input.autoReplyEnabled } : {}),
@@ -103,8 +146,19 @@ export const updateOwnerAgentConfig = async (
       ...(input.autoRemindMissingPhotos !== undefined
         ? { autoRemindMissingPhotos: input.autoRemindMissingPhotos }
         : {}),
+      ...(input.preferredAiProvider !== undefined
+        ? { preferredAiProvider: input.preferredAiProvider }
+        : {}),
+      ...(input.clearByokKey
+        ? { byokProvider: null, byokApiKeyEncrypted: null, byokModel: null }
+        : {
+            ...(input.byokProvider !== undefined ? { byokProvider: input.byokProvider } : {}),
+            ...(encryptedByok !== undefined ? { byokApiKeyEncrypted: encryptedByok } : {}),
+            ...(input.byokModel !== undefined ? { byokModel: input.byokModel || null } : {}),
+          }),
     },
   });
+  return serializeOwnerAgentConfig(updated);
 };
 
 // ------------------------------------------------------------------
@@ -213,13 +267,19 @@ export const draftOwnerInquiryReply = async (params: {
     properties: listingContext,
   });
 
-  const aiReply = await callGeminiText(systemText, promptText);
+  const aiOut = await generateTextWithAi({
+    systemPrompt: systemText,
+    userPrompt: promptText,
+    temperature: 0.5,
+    ownerId: params.ownerId,
+  });
+  const aiReply = aiOut.text;
   const useSw =
     agentConfig.languageMode === 'SW' ||
     (agentConfig.languageMode !== 'EN' && detectSwahili(params.customerMessage));
 
   let reply = aiReply;
-  let mode: 'gemini' | 'smart-fallback' = aiReply ? 'gemini' : 'smart-fallback';
+  let mode: string = aiReply ? aiOut.providerUsed.toLowerCase() : 'smart-fallback';
 
   if (!reply) {
     if (!primary || !pricePair) {
@@ -627,7 +687,6 @@ export const generateListingSocialCopy = async (ownerId: string, listingId: stri
     listingId: listing.id,
   });
 
-  if (config.gemini.apiKey) {
     const prompt =
       `Create two short high-converting social media posts (one English, one Swahili) for this Tanzanian property. ` +
       `Respond as strict JSON {"captionEn":"...","captionSw":"..."}. Data: ${JSON.stringify({
@@ -641,10 +700,15 @@ export const generateListingSocialCopy = async (ownerId: string, listingId: stri
         amenities: listing.amenities.slice(0, 6),
         url: `${config.frontendUrl}/listing/${listing.id}`,
       })}`;
-    const raw = await callGeminiText(
-      'You are a Tanzania hospitality & real estate social media marketer. Always include exact TZS and USD prices and the booking link.',
-      prompt
-    );
+
+    const aiRes = await generateTextWithAi({
+      systemPrompt:
+        'You are a Tanzania hospitality & real estate social media marketer. Always include exact TZS and USD prices and the booking link.',
+      userPrompt: prompt,
+      temperature: 0.6,
+      ownerId,
+    });
+    const raw = aiRes.text;
     if (raw) {
       const cleaned = raw.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
       try {
@@ -662,7 +726,6 @@ export const generateListingSocialCopy = async (ownerId: string, listingId: stri
         // fallback below
       }
     }
-  }
 
   return {
     ...fallback,

@@ -75,6 +75,21 @@ export const config = {
     model: process.env.GEMINI_MODEL ?? 'gemini-2.5-flash',
   },
 
+  openai: {
+    apiKey: optional('OPENAI_API_KEY'),
+    model: process.env.OPENAI_MODEL ?? 'gpt-4o-mini',
+  },
+
+  deepseek: {
+    apiKey: optional('DEEPSEEK_API_KEY'),
+    model: process.env.DEEPSEEK_MODEL ?? 'deepseek-chat',
+  },
+
+  claude: {
+    apiKey: optional('ANTHROPIC_API_KEY'),
+    model: process.env.ANTHROPIC_MODEL ?? 'claude-3-5-haiku-latest',
+  },
+
   azampay: {
     appName: optional('AZAMPAY_APP_NAME'),
     clientId: optional('AZAMPAY_CLIENT_ID'),
@@ -133,6 +148,9 @@ export const serviceStatus = {
     config.pesapal.consumerKey && config.pesapal.consumerSecret
   ),
   gemini: Boolean(config.gemini.apiKey),
+  openai: Boolean(config.openai.apiKey),
+  deepseek: Boolean(config.deepseek.apiKey),
+  claude: Boolean(config.claude.apiKey),
   sms: Boolean(config.africastalking.username && config.africastalking.apiKey),
   whatsapp: Boolean(config.whatsapp.accessToken && config.whatsapp.phoneNumberId),
   email: Boolean(config.email.resendApiKey),

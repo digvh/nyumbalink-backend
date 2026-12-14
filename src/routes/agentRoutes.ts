@@ -3,6 +3,7 @@ import {
   chatWithAgent,
   confirmAgentAction,
   listAgentConversations,
+  listPublicAiProviders,
 } from '../controllers/agentController';
 import { asyncHandler } from '../middleware/errorHandler';
 import { requireAuth } from '../middleware/auth';
@@ -32,6 +33,7 @@ const optionalAuth = async (req: Request, _res: Response, next: NextFunction) =>
 
 export const agentRouter = Router();
 
+agentRouter.get('/providers', asyncHandler(listPublicAiProviders));
 agentRouter.post('/chat', optionalAuth, asyncHandler(chatWithAgent));
 agentRouter.post('/confirm', requireAuth, asyncHandler(confirmAgentAction));
 agentRouter.get('/conversations', requireAuth, asyncHandler(listAgentConversations));

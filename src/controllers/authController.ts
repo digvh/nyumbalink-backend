@@ -29,6 +29,7 @@ const buildUserResponse = (user: {
   idVerificationStatus: string;
   preferredLanguage?: string;
   preferredCurrency?: string;
+  preferredAiProvider?: string;
 }) => ({
   id: user.id,
   phone: user.phone,
@@ -40,6 +41,7 @@ const buildUserResponse = (user: {
   idVerificationStatus: user.idVerificationStatus,
   preferredLanguage: user.preferredLanguage ?? 'sw',
   preferredCurrency: user.preferredCurrency ?? 'TZS',
+  preferredAiProvider: user.preferredAiProvider ?? 'AUTO',
 });
 
 // ------------------------------------------------------------------
@@ -228,7 +230,15 @@ export const refresh = async (req: Request, res: Response): Promise<void> => {
 export const updateProfile = async (req: Request, res: Response): Promise<void> => {
   if (!req.user) throw new AppError('Authentication required', 401);
 
-  const { name, phone: rawPhone, email, avatarUrl, preferredLanguage, preferredCurrency } =
+  const {
+    name,
+    phone: rawPhone,
+    email,
+    avatarUrl,
+    preferredLanguage,
+    preferredCurrency,
+    preferredAiProvider,
+  } =
     req.body as {
       name?: string;
       phone?: string;
@@ -236,6 +246,7 @@ export const updateProfile = async (req: Request, res: Response): Promise<void> 
       avatarUrl?: string;
       preferredLanguage?: 'en' | 'sw';
       preferredCurrency?: 'TZS' | 'USD';
+      preferredAiProvider?: 'AUTO' | 'GEMINI' | 'OPENAI' | 'DEEPSEEK' | 'CLAUDE' | 'BUILTIN';
     };
 
   const current = await prisma.user.findUnique({ where: { id: req.user.id } });
@@ -285,6 +296,10 @@ export const updateProfile = async (req: Request, res: Response): Promise<void> 
 
   if (preferredCurrency) {
     data.preferredCurrency = preferredCurrency;
+  }
+
+  if (preferredAiProvider) {
+    data.preferredAiProvider = preferredAiProvider;
   }
 
   const updated = await prisma.user.update({

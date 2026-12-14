@@ -243,6 +243,63 @@ export const ensurePlatformDefaults = async (): Promise<void> => {
       });
     }
 
+    // 4b. Multi-AI Providers (Super Admin controls which AIs users can select)
+    const aiProviders = [
+      {
+        provider: 'GEMINI' as const,
+        displayName: 'Google Gemini',
+        modelName: process.env.GEMINI_MODEL ?? 'gemini-2.5-flash',
+        description: 'Fast bilingual Swahili & English assistant by Google',
+        isEnabled: true,
+        isDefault: true,
+        sortOrder: 1,
+      },
+      {
+        provider: 'OPENAI' as const,
+        displayName: 'ChatGPT (OpenAI)',
+        modelName: process.env.OPENAI_MODEL ?? 'gpt-4o-mini',
+        description: 'OpenAI GPT model for bookings, travel planning & owner copy',
+        isEnabled: true,
+        isDefault: false,
+        sortOrder: 2,
+      },
+      {
+        provider: 'DEEPSEEK' as const,
+        displayName: 'DeepSeek AI',
+        modelName: process.env.DEEPSEEK_MODEL ?? 'deepseek-chat',
+        description: 'Cost-efficient reasoning & multilingual property assistant',
+        isEnabled: true,
+        isDefault: false,
+        sortOrder: 3,
+      },
+      {
+        provider: 'CLAUDE' as const,
+        displayName: 'Anthropic Claude',
+        modelName: process.env.ANTHROPIC_MODEL ?? 'claude-3-5-haiku-latest',
+        description: 'Natural, polite tenant & guest communication by Anthropic',
+        isEnabled: true,
+        isDefault: false,
+        sortOrder: 4,
+      },
+      {
+        provider: 'BUILTIN' as const,
+        displayName: 'NyumbaLink Smart AI',
+        modelName: 'nyumbalink-bilingual-v2',
+        description: 'Built-in zero-cost Swahili/English/Swanglish engine (always available)',
+        isEnabled: true,
+        isDefault: false,
+        sortOrder: 5,
+      },
+    ];
+
+    for (const ai of aiProviders) {
+      await prisma.aiProviderConfig.upsert({
+        where: { provider: ai.provider },
+        update: {},
+        create: ai,
+      });
+    }
+
     // 5. Ensure multi-floor 3D BuildingUnits for Hotels, Lodges, and Self-Contained Rooms
     const multiRoomListings = await prisma.listing.findMany({
       where: {

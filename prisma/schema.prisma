@@ -166,6 +166,15 @@ enum ReminderTone {
   FIRM
 }
 
+enum AiProvider {
+  AUTO
+  GEMINI
+  OPENAI
+  DEEPSEEK
+  CLAUDE
+  BUILTIN
+}
+
 // ------------------------------------------------------------------
 // Models
 // ------------------------------------------------------------------
@@ -186,6 +195,7 @@ model User {
   idDocumentUrl        String?
   preferredLanguage    String             @default("sw")
   preferredCurrency    Currency           @default(TZS)
+  preferredAiProvider  AiProvider         @default(AUTO)
   createdAt            DateTime           @default(now())
   updatedAt            DateTime           @updatedAt
 
@@ -746,6 +756,7 @@ model AgentConversation {
   guestSessionId String?
   title          String   @default("Ask Nyumba")
   language       String   @default("en")
+  aiProviderUsed String?
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
 
@@ -783,16 +794,33 @@ model AgentUsage {
 // ------------------------------------------------------------------
 
 model OwnerAgentConfig {
-  id                      String   @id @default(cuid())
-  ownerId                 String   @unique
-  autoReplyEnabled        Boolean  @default(false)
-  channels                String[] @default(["IN_APP", "WHATSAPP"])
-  languageMode            String   @default("BILINGUAL")
+  id                      String      @id @default(cuid())
+  ownerId                 String      @unique
+  autoReplyEnabled        Boolean     @default(false)
+  channels                String[]    @default(["IN_APP", "WHATSAPP"])
+  languageMode            String      @default("BILINGUAL")
   customInstructions      String?
-  autoRemindMissingPhotos Boolean  @default(true)
-  updatedAt               DateTime @updatedAt
+  autoRemindMissingPhotos Boolean     @default(true)
+  preferredAiProvider     AiProvider  @default(AUTO)
+  byokProvider            AiProvider?
+  byokApiKeyEncrypted     String?
+  byokModel               String?
+  updatedAt               DateTime    @updatedAt
 
   owner User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+}
+
+model AiProviderConfig {
+  id          String     @id @default(cuid())
+  provider    AiProvider @unique
+  displayName String
+  modelName   String
+  description String?
+  isEnabled   Boolean    @default(true)
+  isDefault   Boolean    @default(false)
+  sortOrder   Int        @default(0)
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
 }
 
 model SocialPostSchedule {

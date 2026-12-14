@@ -1,8 +1,10 @@
-import type { ReminderTone } from '@prisma/client';
-import { config } from '../config';
+import type { AiProvider, ReminderTone } from '@prisma/client';
 import { formatHumanRentDate } from './rentDateUtils';
+import { generateTextWithAi } from './aiGatewayService';
 
 export interface RentReminderMessageContext {
+  ownerId?: string;
+  requestedProvider?: AiProvider;
   tenantName: string;
   propertyName: string;
   unitLabel?: string | null;
@@ -19,41 +21,6 @@ export interface RentReminderMessageContext {
   customTemplateEn?: string | null;
   customTemplateSw?: string | null;
 }
-
-const callGeminiReminder = async (
-  systemPrompt: string,
-  userPrompt: string
-): Promise<string | null> => {
-  if (!config.gemini.apiKey) return null;
-  try {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${config.gemini.model}:generateContent?key=${encodeURIComponent(
-        config.gemini.apiKey
-      )}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: systemPrompt }] },
-          contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
-          generationConfig: { temperature: 0.4 },
-        }),
-        signal: AbortSignal.timeout(10000),
-      }
-    );
-    if (!res.ok) return null;
-    const json = (await res.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    };
-    const text = json.candidates?.[0]?.content?.parts
-      ?.map((p) => p.text ?? '')
-      .join(' ')
-      .trim();
-    return text && text.length > 0 ? text : null;
-  } catch {
-    return null;
-  }
-};
 
 const applyCustomTemplate = (
   template: string,
@@ -160,7 +127,7 @@ export const generatePersonalizedRentMessage = async (
   options?: { allowAi?: boolean }
 ): Promise<{ subject: string; messageBody: string; aiGenerated: boolean }> => {
   const fallback = buildFallbackRentReminder(ctx);
-  if (options?.allowAi === false || !config.gemini.apiKey) {
+  if (options?.allowAi === false) {
     return { ...fallback, aiGenerated: false };
   }
 
@@ -193,14 +160,21 @@ export const generatePersonalizedRentMessage = async (
         : `${ctx.offsetDays}_DAYS_BEFORE_EXPIRATION`,
   });
 
-  const aiText = await callGeminiReminder(systemPrompt, userPrompt);
-  if (!aiText) {
+  const aiRes = await generateTextWithAi({
+    systemPrompt,
+    userPrompt,
+    temperature: 0.4,
+    ownerId: ctx.ownerId,
+    requestedProvider: ctx.requestedProvider,
+  });
+
+  if (!aiRes.text) {
     return { ...fallback, aiGenerated: false };
   }
 
   return {
     subject: fallback.subject,
-    messageBody: aiText,
+    messageBody: aiRes.text,
     aiGenerated: true,
   };
 };

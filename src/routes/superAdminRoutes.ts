@@ -16,6 +16,8 @@ import {
   listPayoutsAdmin,
   reviewPayoutAdmin,
   listAuditLogs,
+  listAiProvidersAdmin,
+  updateAiProviderAdmin,
 } from '../controllers/superAdminController';
 import { asyncHandler } from '../middleware/errorHandler';
 import { requireAuth, requireRole } from '../middleware/auth';
@@ -49,5 +51,8 @@ superAdminRouter.put('/payment-providers/:provider', asyncHandler(updatePaymentP
 
 superAdminRouter.get('/payouts', asyncHandler(listPayoutsAdmin));
 superAdminRouter.put('/payouts/:id', asyncHandler(reviewPayoutAdmin));
+
+superAdminRouter.get('/ai-providers', asyncHandler(listAiProvidersAdmin));
+superAdminRouter.put('/ai-providers/:provider', asyncHandler(updateAiProviderAdmin));
 
 superAdminRouter.get('/audit-logs', asyncHandler(listAuditLogs));

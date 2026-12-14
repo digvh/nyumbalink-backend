@@ -1,10 +1,10 @@
-import { ListingCategory, Prisma } from '@prisma/client';
+import { AiProvider, ListingCategory, Prisma } from '@prisma/client';
 import { prisma } from '../config/database';
-import { config } from '../config';
 import { ensurePlatformDefaults } from '../config/seedPlatformDefaults';
 import { estimateAllVehicleOptions, getTzsPerUsd } from './ridePricingService';
 import { geocodePlace, haversineMeters } from './routingService';
 import { detectLanguageProfile, fuzzyHas, tokenize } from './fuzzyText';
+import { runToolLoopWithAi } from './aiGatewayService';
 
 export interface AgentListingCard {
   id: string;
@@ -56,7 +56,9 @@ export interface AgentReplyPayload {
   rideOptions: Awaited<ReturnType<typeof estimateAllVehicleOptions>>;
   rideContext: AgentRideContext | null;
   pendingAction: AgentPendingAction | null;
-  mode: 'gemini' | 'smart-fallback';
+  mode: string;
+  providerUsed?: string;
+  modelUsed?: string;
 }
 
 const FUNCTION_DECLARATIONS = [
@@ -750,6 +752,7 @@ export const runAgentChat = async (params: {
   userLat?: number;
   userLng?: number;
   cityHint?: string;
+  aiProvider?: AiProvider;
 }): Promise<AgentReplyPayload> => {
   await ensurePlatformDefaults();
 
@@ -807,223 +810,175 @@ export const runAgentChat = async (params: {
   let rideContext: AgentRideContext | null = null;
   let pendingAction: AgentPendingAction | null = null;
   let reply = '';
-  let mode: 'gemini' | 'smart-fallback' = 'smart-fallback';
+  let mode = 'smart-fallback';
+  let providerUsed = 'BUILTIN';
+  let modelUsed = 'nyumbalink-bilingual-v2';
 
-  if (config.gemini.apiKey) {
-    try {
-      mode = 'gemini';
-      const enabledPayments = await prisma.paymentProviderConfig.findMany({
-        where: { isEnabled: true },
-        orderBy: { sortOrder: 'asc' },
-        select: { displayName: true },
+  const enabledPayments = await prisma.paymentProviderConfig.findMany({
+    where: { isEnabled: true },
+    orderBy: { sortOrder: 'asc' },
+    select: { displayName: true },
+  });
+  const paymentList = enabledPayments.map((p) => p.displayName).join(', ') || 'AzamPay, M-Pesa, Cash';
+  const systemText =
+    `You are "Ask Nyumba", the bilingual (English & Swahili) booking and transport assistant for NyumbaLink Tanzania (pilot city: Arusha). ` +
+    `User location hint: ${params.cityHint ?? 'Arusha'} (${params.userLat ?? -3.3869}, ${params.userLng ?? 36.683}). ` +
+    `Always reply strictly in the customer's language (Swahili if they write Swahili, English if they write English; if they mix Swahili+English Swanglish, typos, or incomplete words, infer their real intent naturally and reply cleanly in the dominant language or crisp bilingual Swahili+English). ` +
+    `Platform facts: Enabled payment methods are [${paymentList}]. Customers connect directly with verified owners via WhatsApp/Phone/In-App Chat with zero broker (dalali) fees. Multi-story buildings offer an interactive 3D Building & Room Selector (floor number, room view, 360° preview). ` +
+    `Always provide complete, accurate information returned by your tools: exact price in TZS & USD, price unit (per night / month / sale), address, rating, bedrooms/floors/amenities, and for rides: exact pickup, dropoff, distance (km), ETA (min), and fare in TZS & USD. ` +
+    `Never invent prices, addresses, or driver locations. ` +
+    `Never book or request a ride without first calling prepareBooking or prepareRide so the user sees a confirmation button.`;
+
+  const executeTool = async (name: string, args: Record<string, any>): Promise<unknown> => {
+    if (name === 'searchListings') {
+      const resSearch = await runToolSearchListings({
+        ...args,
+        userLat: params.userLat,
+        userLng: params.userLng,
       });
-      const paymentList = enabledPayments.map((p) => p.displayName).join(', ') || 'AzamPay, M-Pesa, Cash';
-      const systemText =
-        `You are "Ask Nyumba", the bilingual (English & Swahili) booking and transport assistant for NyumbaLink Tanzania (pilot city: Arusha). ` +
-        `User location hint: ${params.cityHint ?? 'Arusha'} (${params.userLat ?? -3.3869}, ${params.userLng ?? 36.683}). ` +
-        `Always reply strictly in the customer's language (Swahili if they write Swahili, English if they write English; if they mix Swahili+English Swanglish, typos, or incomplete words, infer their real intent naturally and reply cleanly in the dominant language or crisp bilingual Swahili+English). ` +
-        `Platform facts: Enabled payment methods are [${paymentList}]. Customers connect directly with verified owners via WhatsApp/Phone/In-App Chat with zero broker (dalali) fees. Multi-story buildings offer an interactive 3D Building & Room Selector (floor number, room view, 360° preview). ` +
-        `Always provide complete, accurate information returned by your tools: exact price in TZS & USD, price unit (per night / month / sale), address, rating, bedrooms/floors/amenities, and for rides: exact pickup, dropoff, distance (km), ETA (min), and fare in TZS & USD. ` +
-        `Never invent prices, addresses, or driver locations. ` +
-        `Never book or request a ride without first calling prepareBooking or prepareRide so the user sees a confirmation button.`;
-
-      const contents: Array<Record<string, unknown>> = [
-        ...convo.messages.map((m) => ({
-          role: m.role === 'assistant' ? 'model' : 'user',
-          parts: [{ text: m.content }],
-        })),
-        { role: 'user', parts: [{ text: params.message }] },
-      ];
-
-      for (let step = 0; step < 4; step++) {
-        const res = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${config.gemini.model}:generateContent?key=${encodeURIComponent(
-            config.gemini.apiKey
-          )}`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              systemInstruction: { parts: [{ text: systemText }] },
-              contents,
-              tools: [{ functionDeclarations: FUNCTION_DECLARATIONS }],
-            }),
-          }
-        );
-
-        const data = (await res.json()) as {
-          candidates?: Array<{
-            content?: {
-              parts?: Array<{
-                text?: string;
-                functionCall?: { name: string; args?: Record<string, any> };
-              }>;
-            };
-          }>;
-        };
-
-        const parts = data.candidates?.[0]?.content?.parts ?? [];
-        const fnCall = parts.find((p) => p.functionCall)?.functionCall;
-
-        if (!fnCall) {
-          reply = parts.map((p) => p.text ?? '').join('\n').trim();
-          break;
-        }
-
-        let toolResult: unknown = {};
-        const args = fnCall.args ?? {};
-
-        if (fnCall.name === 'searchListings') {
-          const resSearch = await runToolSearchListings({
-            ...args,
-            userLat: params.userLat,
-            userLng: params.userLng,
-          });
-          listings = resSearch.listings;
-          toolResult = resSearch;
-        } else if (fnCall.name === 'getListingDetails') {
-          const l = await prisma.listing.findUnique({
-            where: { id: args.listingId },
-            include: {
-              photos: { orderBy: { order: 'asc' }, take: 3 },
-              owner: { select: { name: true, idVerificationStatus: true } },
+      listings = resSearch.listings;
+      return resSearch;
+    }
+    if (name === 'getListingDetails') {
+      const l = await prisma.listing.findUnique({
+        where: { id: args.listingId },
+        include: {
+          photos: { orderBy: { order: 'asc' }, take: 3 },
+          owner: { select: { name: true, idVerificationStatus: true } },
+        },
+      });
+      return l ? { ...l, price: Number(l.price) } : { error: 'Listing not found' };
+    }
+    if (name === 'checkAvailability') {
+      const checkIn = args.checkIn ? new Date(args.checkIn) : new Date();
+      const checkOut = args.checkOut
+        ? new Date(args.checkOut)
+        : new Date(checkIn.getTime() + 86400000);
+      const overlap = await prisma.booking.count({
+        where: {
+          listingId: args.listingId,
+          status: { in: ['PENDING', 'CONFIRMED', 'PAID'] },
+          checkIn: { lt: checkOut },
+          checkOut: { gt: checkIn },
+        },
+      });
+      return {
+        available: overlap === 0,
+        overlappingBookings: overlap,
+        checkIn: checkIn.toISOString().slice(0, 10),
+        checkOut: checkOut.toISOString().slice(0, 10),
+      };
+    }
+    if (name === 'getVehicleOptions') {
+      const resRide = await runToolVehicleOptions({
+        pickupQuery: args.pickupQuery,
+        dropoffQuery: args.dropoffQuery || params.cityHint || 'Arusha',
+        city: args.city || params.cityHint || 'Arusha',
+        userLat: params.userLat,
+        userLng: params.userLng,
+      });
+      rideOptions = resRide.options;
+      rideContext = { city: resRide.city, pickup: resRide.pickup, dropoff: resRide.dropoff };
+      return resRide;
+    }
+    if (name === 'prepareBooking') {
+      const l = await prisma.listing.findUnique({ where: { id: args.listingId } });
+      if (!l) return { error: 'Listing not found' };
+      const nights = Math.max(1, Math.round(args.nights ?? 1));
+      const totalPrice = l.priceUnit === 'night' ? Number(l.price) * nights : Number(l.price);
+      pendingAction = {
+        type: 'CONFIRM_BOOKING',
+        summary: `Book "${l.title}" (${nights} ${l.priceUnit}) for ${totalPrice.toLocaleString()} ${l.currency}`,
+        payload: {
+          listingId: l.id,
+          nights,
+          guests: args.guests ?? 1,
+          totalPrice,
+          currency: l.currency,
+        },
+      };
+      return pendingAction;
+    }
+    if (name === 'prepareRide') {
+      const resRide = await runToolVehicleOptions({
+        pickupQuery: args.pickupQuery,
+        dropoffQuery: args.dropoffQuery || 'Arusha',
+        city: args.city || params.cityHint || 'Arusha',
+        userLat: params.userLat,
+        userLng: params.userLng,
+      });
+      rideOptions = resRide.options;
+      rideContext = { city: resRide.city, pickup: resRide.pickup, dropoff: resRide.dropoff };
+      const chosen =
+        resRide.options.find((o) => o.slug === args.vehicleSlug) ?? resRide.options[1] ?? resRide.options[0];
+      if (!chosen) return { error: 'No vehicles available' };
+      pendingAction = {
+        type: 'CONFIRM_RIDE',
+        summary: `Request ${chosen.name} from ${resRide.pickup.address} to ${resRide.dropoff.address} (~${chosen.estimatedFareTzs.toLocaleString()} TZS / $${chosen.estimatedFareUsd})`,
+        payload: {
+          vehicleTypeId: chosen.vehicleTypeId,
+          vehicleName: chosen.name,
+          city: resRide.city,
+          pickupAddress: resRide.pickup.address,
+          pickupLat: resRide.pickup.lat,
+          pickupLng: resRide.pickup.lng,
+          dropoffAddress: resRide.dropoff.address,
+          dropoffLat: resRide.dropoff.lat,
+          dropoffLng: resRide.dropoff.lng,
+          flightNumber: args.flightNumber ?? null,
+          estimatedFareTzs: chosen.estimatedFareTzs,
+        },
+      };
+      return pendingAction;
+    }
+    if (name === 'getRideStatus') {
+      if (!params.userId) return { error: 'User must be logged in to check ride status.' };
+      const ride = await prisma.ride.findFirst({
+        where: args.rideId ? { id: args.rideId, riderId: params.userId } : { riderId: params.userId },
+        orderBy: { requestedAt: 'desc' },
+        include: {
+          vehicleType: true,
+          vehicle: true,
+          driverUser: {
+            select: {
+              name: true,
+              phone: true,
+              driverProfile: { select: { currentLat: true, currentLng: true, ratingAvg: true } },
             },
-          });
-          toolResult = l
-            ? {
-                ...l,
-                price: Number(l.price),
-              }
-            : { error: 'Listing not found' };
-        } else if (fnCall.name === 'checkAvailability') {
-          const checkIn = args.checkIn ? new Date(args.checkIn) : new Date();
-          const checkOut = args.checkOut
-            ? new Date(args.checkOut)
-            : new Date(checkIn.getTime() + 86400000);
-          const overlap = await prisma.booking.count({
-            where: {
-              listingId: args.listingId,
-              status: { in: ['PENDING', 'CONFIRMED', 'PAID'] },
-              checkIn: { lt: checkOut },
-              checkOut: { gt: checkIn },
-            },
-          });
-          toolResult = {
-            available: overlap === 0,
-            overlappingBookings: overlap,
-            checkIn: checkIn.toISOString().slice(0, 10),
-            checkOut: checkOut.toISOString().slice(0, 10),
-          };
-        } else if (fnCall.name === 'getVehicleOptions') {
-          const resRide = await runToolVehicleOptions({
-            pickupQuery: args.pickupQuery,
-            dropoffQuery: args.dropoffQuery || params.cityHint || 'Arusha',
-            city: args.city || params.cityHint || 'Arusha',
-            userLat: params.userLat,
-            userLng: params.userLng,
-          });
-          rideOptions = resRide.options;
-          rideContext = { city: resRide.city, pickup: resRide.pickup, dropoff: resRide.dropoff };
-          toolResult = resRide;
-        } else if (fnCall.name === 'prepareBooking') {
-          const l = await prisma.listing.findUnique({ where: { id: args.listingId } });
-          if (l) {
-            const nights = Math.max(1, Math.round(args.nights ?? 1));
-            const totalPrice = l.priceUnit === 'night' ? Number(l.price) * nights : Number(l.price);
-            pendingAction = {
-              type: 'CONFIRM_BOOKING',
-              summary: `Book "${l.title}" (${nights} ${l.priceUnit}) for ${totalPrice.toLocaleString()} ${l.currency}`,
-              payload: {
-                listingId: l.id,
-                nights,
-                guests: args.guests ?? 1,
-                totalPrice,
-                currency: l.currency,
-              },
-            };
-            toolResult = pendingAction;
-          } else {
-            toolResult = { error: 'Listing not found' };
-          }
-        } else if (fnCall.name === 'prepareRide') {
-          const resRide = await runToolVehicleOptions({
-            pickupQuery: args.pickupQuery,
-            dropoffQuery: args.dropoffQuery || 'Arusha',
-            city: args.city || params.cityHint || 'Arusha',
-            userLat: params.userLat,
-            userLng: params.userLng,
-          });
-          rideOptions = resRide.options;
-          rideContext = { city: resRide.city, pickup: resRide.pickup, dropoff: resRide.dropoff };
-          const chosen =
-            resRide.options.find((o) => o.slug === args.vehicleSlug) ?? resRide.options[1] ?? resRide.options[0];
-          if (chosen) {
-            pendingAction = {
-              type: 'CONFIRM_RIDE',
-              summary: `Request ${chosen.name} from ${resRide.pickup.address} to ${resRide.dropoff.address} (~${chosen.estimatedFareTzs.toLocaleString()} TZS / $${chosen.estimatedFareUsd})`,
-              payload: {
-                vehicleTypeId: chosen.vehicleTypeId,
-                vehicleName: chosen.name,
-                city: resRide.city,
-                pickupAddress: resRide.pickup.address,
-                pickupLat: resRide.pickup.lat,
-                pickupLng: resRide.pickup.lng,
-                dropoffAddress: resRide.dropoff.address,
-                dropoffLat: resRide.dropoff.lat,
-                dropoffLng: resRide.dropoff.lng,
-                flightNumber: args.flightNumber ?? null,
-                estimatedFareTzs: chosen.estimatedFareTzs,
-              },
-            };
-            toolResult = pendingAction;
-          }
-        } else if (fnCall.name === 'getRideStatus') {
-          if (!params.userId) {
-            toolResult = { error: 'User must be logged in to check ride status.' };
-          } else {
-            const ride = await prisma.ride.findFirst({
-              where: args.rideId ? { id: args.rideId, riderId: params.userId } : { riderId: params.userId },
-              orderBy: { requestedAt: 'desc' },
-              include: {
-                vehicleType: true,
-                vehicle: true,
-                driverUser: {
-                  select: {
-                    name: true,
-                    phone: true,
-                    driverProfile: { select: { currentLat: true, currentLng: true, ratingAvg: true } },
-                  },
-                },
-              },
-            });
-            toolResult = ride
-              ? { ...ride, estimatedFare: Number(ride.estimatedFare) }
-              : { error: 'No rides found' };
-          }
-        } else if (fnCall.name === 'convertCurrency') {
-          const rate = await getTzsPerUsd();
-          const amt = Number(args.amount ?? 0);
-          toolResult =
-            String(args.from).toUpperCase() === 'USD'
-              ? { tzs: Math.round(amt * rate), rate }
-              : { usd: Number((amt / rate).toFixed(2)), rate };
-        }
+          },
+        },
+      });
+      return ride ? { ...ride, estimatedFare: Number(ride.estimatedFare) } : { error: 'No rides found' };
+    }
+    if (name === 'convertCurrency') {
+      const rate = await getTzsPerUsd();
+      const amt = Number(args.amount ?? 0);
+      return String(args.from).toUpperCase() === 'USD'
+        ? { tzs: Math.round(amt * rate), rate }
+        : { usd: Number((amt / rate).toFixed(2)), rate };
+    }
+    return { error: `Unknown tool: ${name}` };
+  };
 
-        contents.push({ role: 'model', parts: [{ functionCall: fnCall }] });
-        contents.push({
-          role: 'user',
-          parts: [
-            {
-              functionResponse: {
-                name: fnCall.name,
-                response: { result: toolResult },
-              },
-            },
-          ],
-        });
-      }
-    } catch {
-      mode = 'smart-fallback';
+  if (params.aiProvider !== 'BUILTIN') {
+    const aiRes = await runToolLoopWithAi({
+      requestedProvider: params.aiProvider ?? null,
+      userId: params.userId ?? null,
+      systemPrompt: systemText,
+      history: convo.messages.map((m) => ({
+        role: m.role === 'assistant' ? 'assistant' : 'user',
+        content: m.content,
+      })),
+      userMessage: params.message,
+      tools: FUNCTION_DECLARATIONS,
+      executeTool,
+    });
+
+    if (aiRes.text) {
+      reply = aiRes.text;
+      providerUsed = aiRes.providerUsed;
+      modelUsed = aiRes.modelUsed;
+      mode = aiRes.providerUsed.toLowerCase();
     }
   }
 
@@ -1212,6 +1167,11 @@ export const runAgentChat = async (params: {
     }
   }
 
+  await prisma.agentConversation.update({
+    where: { id: convo.id },
+    data: { aiProviderUsed: providerUsed },
+  });
+
   await prisma.agentMessage.create({
     data: {
       conversationId: convo.id,
@@ -1221,6 +1181,8 @@ export const runAgentChat = async (params: {
         listingsCount: listings.length,
         rideOptionsCount: rideOptions.length,
         pendingAction,
+        providerUsed,
+        modelUsed,
       } as any,
     },
   });
@@ -1233,5 +1195,7 @@ export const runAgentChat = async (params: {
     rideContext,
     pendingAction,
     mode,
+    providerUsed,
+    modelUsed,
   };
 };

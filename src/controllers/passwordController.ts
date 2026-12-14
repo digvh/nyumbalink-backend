@@ -32,6 +32,7 @@ const buildUserResponse = (user: {
   idVerificationStatus: string;
   preferredLanguage?: string;
   preferredCurrency?: string;
+  preferredAiProvider?: string;
 }) => ({
   id: user.id,
   phone: user.phone,
@@ -43,6 +44,7 @@ const buildUserResponse = (user: {
   idVerificationStatus: user.idVerificationStatus,
   preferredLanguage: user.preferredLanguage ?? 'sw',
   preferredCurrency: user.preferredCurrency ?? 'TZS',
+  preferredAiProvider: user.preferredAiProvider ?? 'AUTO',
 });
 
 // ------------------------------------------------------------------

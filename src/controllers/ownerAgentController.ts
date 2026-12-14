@@ -1,4 +1,5 @@
 import { Request, Response } from 'express';
+import type { AiProvider } from '@prisma/client';
 import { AppError } from '../middleware/errorHandler';
 import {
   auditOwnerPhotos,
@@ -28,13 +29,25 @@ export const saveOwnerAgentConfig = async (req: Request, res: Response): Promise
     languageMode,
     customInstructions,
     autoRemindMissingPhotos,
+    preferredAiProvider,
+    byokProvider,
+    byokApiKey,
+    byokModel,
+    clearByokKey,
   } = req.body as {
     autoReplyEnabled?: boolean;
     channels?: InquiryChannel[];
     languageMode?: string;
     customInstructions?: string | null;
     autoRemindMissingPhotos?: boolean;
+    preferredAiProvider?: AiProvider;
+    byokProvider?: AiProvider | null;
+    byokApiKey?: string | null;
+    byokModel?: string | null;
+    clearByokKey?: boolean;
   };
+
+  const allowedAi: AiProvider[] = ['AUTO', 'GEMINI', 'OPENAI', 'DEEPSEEK', 'CLAUDE', 'BUILTIN'];
 
   const config = await updateOwnerAgentConfig(req.user.id, {
     autoReplyEnabled,
@@ -42,6 +55,13 @@ export const saveOwnerAgentConfig = async (req: Request, res: Response): Promise
     languageMode,
     customInstructions,
     autoRemindMissingPhotos,
+    preferredAiProvider:
+      preferredAiProvider && allowedAi.includes(preferredAiProvider) ? preferredAiProvider : undefined,
+    byokProvider:
+      byokProvider && allowedAi.includes(byokProvider) ? byokProvider : byokProvider === null ? null : undefined,
+    byokApiKey,
+    byokModel,
+    clearByokKey,
   });
 
   res.json({ success: true, message: 'Owner AI agent settings saved', data: { config } });
