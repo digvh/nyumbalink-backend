@@ -154,6 +154,12 @@ const KNOWN_TANZANIA_PLACES: Array<{
   },
 ];
 
+const GEO_CACHE_TTL_MS = 15 * 60 * 1000;
+const reverseGeoCache = new Map<
+  string,
+  { expiresAt: number; value: { displayName: string; region?: string; city?: string; address?: string } }
+>();
+
 export const reverseGeocodeCoords = async (
   lat: number,
   lng: number
@@ -163,6 +169,11 @@ export const reverseGeocodeCoords = async (
   city?: string;
   address?: string;
 }> => {
+  const cacheKey = `${lat.toFixed(4)},${lng.toFixed(4)}`;
+  const cached = reverseGeoCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.value;
+  }
   // Check closest known Tanzania hub within 12km
   let closestHub: { name: string; city: string; dist: number } | null = null;
   for (const place of KNOWN_TANZANIA_PLACES) {
@@ -209,12 +220,15 @@ export const reverseGeocodeCoords = async (
         addr.city ||
         closestHub?.city;
       const streetParts = [addr.road, addr.neighbourhood, addr.suburb].filter(Boolean);
-      return {
+      const result = {
         displayName: json.display_name || closestHub?.name || `${lat.toFixed(4)}, ${lng.toFixed(4)}`,
         region: region?.replace(/\s+Region$/i, ''),
         city,
         address: streetParts.length > 0 ? streetParts.join(', ') : json.display_name,
       };
+      if (reverseGeoCache.size > 500) reverseGeoCache.clear();
+      reverseGeoCache.set(cacheKey, { expiresAt: Date.now() + GEO_CACHE_TTL_MS, value: result });
+      return result;
     }
   } catch {
     // fallback below

@@ -23,9 +23,10 @@ export const searchQuerySchema = z.object({
     bathrooms: numberFromQuery(z.number().int().nonnegative()),
     maxGuests: numberFromQuery(z.number().int().positive()),
 
-    // Geo — for sorting by distance
+    // Geo — for sorting by distance & optional radius filter (km)
     lat: numberFromQuery(z.number().min(-90).max(90)),
     lng: numberFromQuery(z.number().min(-180).max(180)),
+    radiusKm: numberFromQuery(z.number().positive().max(1000)),
 
     sortBy: z
       .enum(['newest', 'oldest', 'price_asc', 'price_desc', 'rating', 'distance'])

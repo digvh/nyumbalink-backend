@@ -45,6 +45,7 @@ export const searchListings = async (req: Request, res: Response): Promise<void>
     maxGuests,
     lat,
     lng,
+    radiusKm,
     sortBy = 'newest',
     page = 1,
     limit = 12,
@@ -118,15 +119,54 @@ export const searchListings = async (req: Request, res: Response): Promise<void>
 
     const idList = Prisma.join(ids);
 
-    const rows = await prisma.$queryRaw<
-      Array<{ id: string; distance_km: number }>
-    >(Prisma.sql`
-      SELECT id, ${distanceExpr} AS distance_km
-      FROM "Listing"
-      WHERE id IN (${idList})
-      ORDER BY distance_km ASC
-      LIMIT ${limit} OFFSET ${skip}
-    `);
+    let rows: Array<{ id: string; distance_km: number }> = [];
+    let totalMatches = ids.length;
+    let withinRadius = true;
+
+    if (radiusKm !== undefined) {
+      const countRows = await prisma.$queryRaw<Array<{ cnt: number }>>(Prisma.sql`
+        SELECT COUNT(*)::int AS cnt
+        FROM "Listing"
+        WHERE id IN (${idList})
+          AND ${distanceExpr} <= ${radiusKm}
+      `);
+      const withinCount = Number(countRows[0]?.cnt ?? 0);
+
+      if (withinCount > 0) {
+        totalMatches = withinCount;
+        rows = await prisma.$queryRaw<
+          Array<{ id: string; distance_km: number }>
+        >(Prisma.sql`
+          SELECT id, ${distanceExpr} AS distance_km
+          FROM "Listing"
+          WHERE id IN (${idList})
+            AND ${distanceExpr} <= ${radiusKm}
+          ORDER BY distance_km ASC
+          LIMIT ${limit} OFFSET ${skip}
+        `);
+      } else {
+        withinRadius = false;
+        rows = await prisma.$queryRaw<
+          Array<{ id: string; distance_km: number }>
+        >(Prisma.sql`
+          SELECT id, ${distanceExpr} AS distance_km
+          FROM "Listing"
+          WHERE id IN (${idList})
+          ORDER BY distance_km ASC
+          LIMIT ${limit} OFFSET ${skip}
+        `);
+      }
+    } else {
+      rows = await prisma.$queryRaw<
+        Array<{ id: string; distance_km: number }>
+      >(Prisma.sql`
+        SELECT id, ${distanceExpr} AS distance_km
+        FROM "Listing"
+        WHERE id IN (${idList})
+        ORDER BY distance_km ASC
+        LIMIT ${limit} OFFSET ${skip}
+      `);
+    }
 
     const rowIds = rows.map((r) => r.id);
     const distanceMap = new Map(rows.map((r) => [r.id, Number(r.distance_km)]));
@@ -144,6 +184,9 @@ export const searchListings = async (req: Request, res: Response): Promise<void>
       .map((id) => listings.find((l) => l.id === id))
       .filter((l): l is NonNullable<typeof l> => Boolean(l));
 
+    const nearestDistanceKm =
+      rows.length > 0 ? Number(Number(rows[0].distance_km).toFixed(2)) : null;
+
     res.json({
       success: true,
       data: {
@@ -155,10 +198,11 @@ export const searchListings = async (req: Request, res: Response): Promise<void>
         pagination: {
           page,
           limit,
-          total: ids.length,
-          totalPages: Math.max(1, Math.ceil(ids.length / limit)),
+          total: totalMatches,
+          totalPages: Math.max(1, Math.ceil(totalMatches / limit)),
         },
         center: { lat, lng },
+        ...(radiusKm !== undefined ? { radiusKm, withinRadius, nearestDistanceKm } : {}),
       },
     });
     return;
