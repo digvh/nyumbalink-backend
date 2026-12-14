@@ -352,7 +352,7 @@ export const generateTextWithAi = async (params: {
     userId: params.userId,
     ownerId: params.ownerId,
   });
-  const temp = params.temperature ?? 0.45;
+  const temp = params.temperature ?? 0.2;
 
   for (const cand of chain) {
     if (cand.provider === 'BUILTIN') {
@@ -472,7 +472,7 @@ const runGeminiToolLoop = async (
     },
   ];
 
-  for (let step = 0; step < 4; step++) {
+  for (let step = 0; step < 6; step++) {
     const res = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
       {
@@ -482,6 +482,7 @@ const runGeminiToolLoop = async (
           systemInstruction: { parts: [{ text: systemText }] },
           contents,
           tools: geminiTools,
+          generationConfig: { temperature: 0.2 },
         }),
         signal: AbortSignal.timeout(15000),
       }
@@ -542,7 +543,7 @@ const runOpenAiCompatToolLoop = async (
     },
   }));
 
-  for (let step = 0; step < 4; step++) {
+  for (let step = 0; step < 6; step++) {
     const res = await fetch(endpoint, {
       method: 'POST',
       headers: {
@@ -554,6 +555,7 @@ const runOpenAiCompatToolLoop = async (
         messages,
         tools: openAiTools,
         tool_choice: 'auto',
+        temperature: 0.2,
       }),
       signal: AbortSignal.timeout(15000),
     });
@@ -619,7 +621,7 @@ const runClaudeToolLoop = async (
     input_schema: toJsonSchemaType(t.parameters),
   }));
 
-  for (let step = 0; step < 4; step++) {
+  for (let step = 0; step < 6; step++) {
     const res = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
       headers: {
@@ -629,7 +631,8 @@ const runClaudeToolLoop = async (
       },
       body: JSON.stringify({
         model,
-        max_tokens: 1024,
+        max_tokens: 1500,
+        temperature: 0.2,
         system: systemText,
         tools: claudeTools,
         messages,

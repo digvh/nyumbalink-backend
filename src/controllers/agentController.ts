@@ -14,7 +14,16 @@ export const listPublicAiProviders = async (_req: Request, res: Response): Promi
 };
 
 export const chatWithAgent = async (req: Request, res: Response): Promise<void> => {
-  const { conversationId, message, guestSessionId, userLat, userLng, cityHint, aiProvider } = req.body as {
+  const {
+    conversationId,
+    message,
+    guestSessionId,
+    userLat,
+    userLng,
+    cityHint,
+    aiProvider,
+    preferredLanguage,
+  } = req.body as {
     conversationId?: string;
     message: string;
     guestSessionId?: string;
@@ -22,6 +31,7 @@ export const chatWithAgent = async (req: Request, res: Response): Promise<void> 
     userLng?: number;
     cityHint?: string;
     aiProvider?: AiProvider;
+    preferredLanguage?: 'en' | 'sw';
   };
 
   if (!message || !message.trim()) {
@@ -40,6 +50,7 @@ export const chatWithAgent = async (req: Request, res: Response): Promise<void> 
     userLng,
     cityHint,
     aiProvider: selectedAi,
+    preferredLanguage: preferredLanguage === 'sw' || preferredLanguage === 'en' ? preferredLanguage : undefined,
   });
 
   res.json({ success: true, data: result });
@@ -56,24 +67,39 @@ export const confirmAgentAction = async (req: Request, res: Response): Promise<v
   };
 
   if (type === 'CONFIRM_BOOKING') {
-    const { listingId, nights = 1, guests = 1 } = payload;
+    const {
+      listingId,
+      nights = 1,
+      guests = 1,
+      unitId,
+      unitLabel,
+      checkIn: rawCheckIn,
+      checkOut: rawCheckOut,
+    } = payload;
     const listing = await prisma.listing.findUnique({ where: { id: listingId } });
     if (!listing) throw new AppError('Listing not found', 404);
 
-    const checkIn = new Date();
-    checkIn.setHours(14, 0, 0, 0);
-    const checkOut = new Date(checkIn);
-    checkOut.setDate(checkOut.getDate() + Math.max(1, Number(nights)));
+    const checkIn = rawCheckIn ? new Date(String(rawCheckIn)) : new Date();
+    if (!rawCheckIn) checkIn.setHours(14, 0, 0, 0);
+    const checkOut = rawCheckOut
+      ? new Date(String(rawCheckOut))
+      : new Date(checkIn.getTime() + Math.max(1, Number(nights)) * 86400000);
 
+    const unit = unitId
+      ? await prisma.buildingUnit.findFirst({ where: { id: String(unitId), listingId: listing.id } })
+      : null;
+    const basePrice = unit ? Number(unit.price) : Number(listing.price);
     const totalPrice =
       listing.priceUnit === 'night'
-        ? Number(listing.price) * Math.max(1, Number(nights))
-        : Number(listing.price);
+        ? basePrice * Math.max(1, Number(nights))
+        : basePrice;
 
     const booking = await prisma.booking.create({
       data: {
         listingId: listing.id,
         guestId: req.user.id,
+        unitId: unit?.id ?? null,
+        unitLabel: unitLabel ? String(unitLabel) : unit ? `Floor ${unit.floorNumber} - ${unit.unitNumber}` : null,
         checkIn,
         checkOut,
         guests: Number(guests) || 1,

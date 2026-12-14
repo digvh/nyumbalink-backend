@@ -65,7 +65,7 @@ const FUNCTION_DECLARATIONS = [
   {
     name: 'searchListings',
     description:
-      'Search NyumbaLink properties (hotels, lodges, self-contained rooms, restaurants, bars, land) with optional budget in TZS or USD, category, city, and nights.',
+      'Search NyumbaLink properties (hotels, lodges, self-contained rooms, restaurants, bars, land) with optional budget in TZS or USD, category, city, keyword/amenity, radiusKm, bedrooms, sortCheapest, nights, and guests.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -76,6 +76,13 @@ const FUNCTION_DECLARATIONS = [
           description: 'HOTEL, LODGE, SELF_CONTAINED_ROOM, RESTAURANT, BAR, or LAND',
         },
         city: { type: 'STRING', description: 'City or region name e.g. Arusha, Dar es Salaam, Zanzibar' },
+        keyword: {
+          type: 'STRING',
+          description: 'Feature, amenity, or area keyword e.g. wifi, pool, parking, breakfast, ac, sekei',
+        },
+        sortCheapest: { type: 'BOOLEAN', description: 'Set true when user asks for cheapest/budget stays' },
+        bedrooms: { type: 'NUMBER', description: 'Minimum number of bedrooms' },
+        radiusKm: { type: 'NUMBER', description: 'Maximum distance from user in km' },
         nights: { type: 'NUMBER', description: 'Number of nights for nightly stays (default 1)' },
         guests: { type: 'NUMBER', description: 'Number of guests' },
       },
@@ -84,13 +91,48 @@ const FUNCTION_DECLARATIONS = [
   {
     name: 'getListingDetails',
     description:
-      'Get full accurate details for a single listing by ID (address, amenities, bedrooms, bathrooms, max guests, owner name, rating, coordinates).',
+      'Get full accurate details for a single listing by ID (address, amenities, bedrooms, bathrooms, max guests, owner name, rating, coordinates, and floor/room count).',
     parameters: {
       type: 'OBJECT',
       properties: {
         listingId: { type: 'STRING' },
       },
       required: ['listingId'],
+    },
+  },
+  {
+    name: 'getAvailableRooms',
+    description:
+      'Get available rooms/units with floor numbers, view types (CITY/OCEAN/MOUNTAIN/GARDEN), prices, and 360° panorama availability for a multi-story building listing.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        listingId: { type: 'STRING' },
+      },
+      required: ['listingId'],
+    },
+  },
+  {
+    name: 'getListingReviews',
+    description:
+      'Get recent verified guest reviews and rating summary for a listing so you can answer questions about cleanliness, Wi-Fi, safety, or service.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        listingId: { type: 'STRING' },
+      },
+      required: ['listingId'],
+    },
+  },
+  {
+    name: 'getMyBookings',
+    description:
+      'Get the logged-in user’s recent property bookings and payment statuses.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        status: { type: 'STRING', description: 'Optional filter: PENDING, CONFIRMED, PAID, CANCELLED' },
+      },
     },
   },
   {
@@ -124,11 +166,14 @@ const FUNCTION_DECLARATIONS = [
   {
     name: 'prepareBooking',
     description:
-      'Prepare a booking confirmation card for a specific listing ID. Always call this before booking so the user can confirm.',
+      'Prepare a booking confirmation card for a specific listing ID (and optional unitId/dates). Always call this before booking so the user can confirm.',
     parameters: {
       type: 'OBJECT',
       properties: {
         listingId: { type: 'STRING' },
+        unitId: { type: 'STRING', description: 'Optional room/unit ID from getAvailableRooms' },
+        checkIn: { type: 'STRING', description: 'Optional check-in ISO date YYYY-MM-DD' },
+        checkOut: { type: 'STRING', description: 'Optional check-out ISO date YYYY-MM-DD' },
         nights: { type: 'NUMBER' },
         guests: { type: 'NUMBER' },
       },
@@ -176,6 +221,17 @@ const FUNCTION_DECLARATIONS = [
   },
 ];
 
+const AMENITY_SYNONYMS: Record<string, string[]> = {
+  wifi: ['wifi', 'wi-fi', 'intaneti', 'internet'],
+  pool: ['pool', 'swimming', 'bwawa'],
+  parking: ['parking', 'maegesho'],
+  breakfast: ['breakfast', 'kifungua', 'chai'],
+  ac: ['ac', 'air condition', 'kiyoyozi'],
+  kitchen: ['kitchen', 'jiko'],
+  security: ['security', 'guard', 'ulinzi'],
+  balcony: ['balcony', 'roshani'],
+};
+
 async function runToolSearchListings(args: {
   budget?: number;
   currency?: string;
@@ -184,10 +240,18 @@ async function runToolSearchListings(args: {
   keyword?: string;
   nights?: number;
   guests?: number;
+  bedrooms?: number;
+  radiusKm?: number;
   sortCheapest?: boolean;
   userLat?: number;
   userLng?: number;
-}): Promise<{ listings: AgentListingCard[]; budgetTzs?: number; tzsPerUsd: number }> {
+}): Promise<{
+  listings: AgentListingCard[];
+  budgetTzs?: number;
+  tzsPerUsd: number;
+  exactBudgetMatchesCount: number;
+  exactRadiusMatchesCount: number;
+}> {
   const tzsPerUsd = await getTzsPerUsd();
   const nights = Math.max(1, Math.round(args.nights ?? 1));
   const budgetTzs =
@@ -215,15 +279,8 @@ async function runToolSearchListings(args: {
       ],
     });
   }
-  if (args.keyword && args.keyword.trim()) {
-    const kw = args.keyword.trim();
-    andFilters.push({
-      OR: [
-        { title: { contains: kw, mode: 'insensitive' } },
-        { description: { contains: kw, mode: 'insensitive' } },
-        { amenities: { has: kw } },
-      ],
-    });
+  if (args.bedrooms && args.bedrooms > 0) {
+    andFilters.push({ bedrooms: { gte: Math.round(args.bedrooms) } });
   }
   if (args.guests && args.guests > 0) {
     andFilters.push({
@@ -241,10 +298,26 @@ async function runToolSearchListings(args: {
       owner: { select: { name: true, idVerificationStatus: true } },
       units: { where: { status: 'AVAILABLE' }, select: { id: true } },
     },
-    take: 50,
+    orderBy: [{ isVerified: 'desc' }, { averageRating: 'desc' }],
+    take: 200,
   });
 
-  const mapped: AgentListingCard[] = raw.map((l) => {
+  // Case-insensitive keyword + amenity + Swahili synonym filtering
+  const kwRaw = args.keyword?.trim().toLowerCase();
+  const kwVariants = kwRaw
+    ? Object.entries(AMENITY_SYNONYMS).find(([k, vals]) => kwRaw.includes(k) || vals.some((v) => kwRaw.includes(v)))?.[1] ?? [kwRaw]
+    : [];
+
+  const keywordFiltered = kwRaw
+    ? raw.filter((l) => {
+        const hay = `${l.title} ${l.description} ${l.address ?? ''} ${l.city} ${l.region} ${(l.amenities ?? []).join(' ')}`.toLowerCase();
+        return kwVariants.some((v) => hay.includes(v));
+      })
+    : raw;
+
+  const effectiveRaw = keywordFiltered.length > 0 ? keywordFiltered : raw;
+
+  const mapped: AgentListingCard[] = effectiveRaw.map((l) => {
     const priceTzs = Number(l.price);
     const priceUsd = Number((priceTzs / tzsPerUsd).toFixed(2));
     const totalEstimatedTzs = l.priceUnit === 'night' ? priceTzs * nights : priceTzs;
@@ -288,7 +361,14 @@ async function runToolSearchListings(args: {
     };
   });
 
-  const within = mapped
+  const radiusMatches =
+    args.radiusKm && args.radiusKm > 0
+      ? mapped.filter((m) => m.distanceKm != null && m.distanceKm <= args.radiusKm!)
+      : mapped;
+  const exactRadiusMatchesCount = radiusMatches.length;
+  const pool = radiusMatches.length > 0 ? radiusMatches : mapped;
+
+  const within = pool
     .filter((m) => m.withinBudget)
     .sort((a, b) => {
       if (args.sortCheapest) return a.totalEstimatedTzs - b.totalEstimatedTzs;
@@ -299,13 +379,30 @@ async function runToolSearchListings(args: {
     });
 
   if (within.length > 0) {
-    return { listings: within.slice(0, 5), budgetTzs, tzsPerUsd };
+    return {
+      listings: within.slice(0, 5),
+      budgetTzs,
+      tzsPerUsd,
+      exactBudgetMatchesCount: within.length,
+      exactRadiusMatchesCount,
+    };
   }
 
-  const closest = [...mapped]
-    .sort((a, b) => a.totalEstimatedTzs - b.totalEstimatedTzs)
+  const closest = [...pool]
+    .sort((a, b) => {
+      if (a.distanceKm != null && b.distanceKm != null && Math.abs(a.distanceKm - b.distanceKm) > 1) {
+        return a.distanceKm - b.distanceKm;
+      }
+      return a.totalEstimatedTzs - b.totalEstimatedTzs;
+    })
     .slice(0, 4);
-  return { listings: closest, budgetTzs, tzsPerUsd };
+  return {
+    listings: closest,
+    budgetTzs,
+    tzsPerUsd,
+    exactBudgetMatchesCount: 0,
+    exactRadiusMatchesCount,
+  };
 }
 
 const BARE_CITY_NAMES = new Set([
@@ -753,6 +850,7 @@ export const runAgentChat = async (params: {
   userLng?: number;
   cityHint?: string;
   aiProvider?: AiProvider;
+  preferredLanguage?: 'en' | 'sw';
 }): Promise<AgentReplyPayload> => {
   await ensurePlatformDefaults();
 
@@ -814,19 +912,34 @@ export const runAgentChat = async (params: {
   let providerUsed = 'BUILTIN';
   let modelUsed = 'nyumbalink-bilingual-v2';
 
+  const prevListingIds = (convo.messages ?? [])
+    .slice()
+    .reverse()
+    .map((m) => (m.metadata as { listingIds?: string[] } | null)?.listingIds)
+    .find((arr) => Array.isArray(arr) && arr.length > 0);
+
   const enabledPayments = await prisma.paymentProviderConfig.findMany({
     where: { isEnabled: true },
     orderBy: { sortOrder: 'asc' },
     select: { displayName: true },
   });
   const paymentList = enabledPayments.map((p) => p.displayName).join(', ') || 'AzamPay, M-Pesa, Cash';
+  const langInstruction = params.preferredLanguage
+    ? `Active UI language: ${params.preferredLanguage === 'sw' ? 'Kiswahili' : 'English'} (use this for short/ambiguous queries, otherwise match the customer's message language). `
+    : '';
+  const memoryHint = prevListingIds?.length
+    ? `Previously shown listing IDs in this chat (ordered 1..N): ${prevListingIds.join(', ')}. Use these IDs when the user refers to "the first one", "the second hotel", etc. `
+    : '';
   const systemText =
     `You are "Ask Nyumba", the bilingual (English & Swahili) booking and transport assistant for NyumbaLink Tanzania (pilot city: Arusha). ` +
-    `User location hint: ${params.cityHint ?? 'Arusha'} (${params.userLat ?? -3.3869}, ${params.userLng ?? 36.683}). ` +
+    `User location hint: ${params.cityHint ?? 'Arusha'}${params.userLat != null && params.userLng != null ? ` (${params.userLat}, ${params.userLng})` : ' (GPS unavailable)'}. ` +
+    langInstruction +
+    memoryHint +
     `Always reply strictly in the customer's language (Swahili if they write Swahili, English if they write English; if they mix Swahili+English Swanglish, typos, or incomplete words, infer their real intent naturally and reply cleanly in the dominant language or crisp bilingual Swahili+English). ` +
     `Platform facts: Enabled payment methods are [${paymentList}]. Customers connect directly with verified owners via WhatsApp/Phone/In-App Chat with zero broker (dalali) fees. Multi-story buildings offer an interactive 3D Building & Room Selector (floor number, room view, 360° preview). ` +
     `Always provide complete, accurate information returned by your tools: exact price in TZS & USD, price unit (per night / month / sale), address, rating, bedrooms/floors/amenities, and for rides: exact pickup, dropoff, distance (km), ETA (min), and fare in TZS & USD. ` +
-    `Never invent prices, addresses, or driver locations. ` +
+    `If searchListings returns exactBudgetMatchesCount === 0 or exactRadiusMatchesCount === 0, state honestly that nothing matched strictly inside the budget or radius before presenting closest alternatives. ` +
+    `Never invent listing IDs, prices, addresses, reviews, or driver locations. ` +
     `Never book or request a ride without first calling prepareBooking or prepareRide so the user sees a confirmation button.`;
 
   const executeTool = async (name: string, args: Record<string, any>): Promise<unknown> => {
@@ -845,9 +958,96 @@ export const runAgentChat = async (params: {
         include: {
           photos: { orderBy: { order: 'asc' }, take: 3 },
           owner: { select: { name: true, idVerificationStatus: true } },
+          units: { where: { status: 'AVAILABLE' }, select: { id: true, floorNumber: true, unitNumber: true } },
         },
       });
-      return l ? { ...l, price: Number(l.price) } : { error: 'Listing not found' };
+      return l
+        ? { ...l, price: Number(l.price), availableUnitsCount: l.units.length }
+        : { error: 'Listing not found' };
+    }
+    if (name === 'getAvailableRooms') {
+      const units = await prisma.buildingUnit.findMany({
+        where: { listingId: args.listingId, status: 'AVAILABLE' },
+        orderBy: [{ floorNumber: 'asc' }, { unitNumber: 'asc' }],
+        take: 25,
+      });
+      return {
+        listingId: args.listingId,
+        availableCount: units.length,
+        rooms: units.map((u) => ({
+          id: u.id,
+          floorNumber: u.floorNumber,
+          unitNumber: u.unitNumber,
+          label: u.label,
+          viewType: u.viewType,
+          price: Number(u.price),
+          currency: u.currency,
+          bedrooms: u.bedrooms,
+          bathrooms: u.bathrooms,
+          hasBalcony: u.hasBalcony,
+          hasAc: u.hasAc,
+          hasElevator: u.hasElevator,
+          hasPanorama360: Boolean(u.panoramaUrl),
+        })),
+      };
+    }
+    if (name === 'getListingReviews') {
+      const [listing, reviews] = await Promise.all([
+        prisma.listing.findUnique({
+          where: { id: args.listingId },
+          select: { title: true, averageRating: true, reviewCount: true },
+        }),
+        prisma.review.findMany({
+          where: { listingId: args.listingId },
+          orderBy: { createdAt: 'desc' },
+          take: 5,
+          include: { user: { select: { name: true } } },
+        }),
+      ]);
+      if (!listing) return { error: 'Listing not found' };
+      return {
+        title: listing.title,
+        averageRating: listing.averageRating,
+        reviewCount: listing.reviewCount,
+        reviews: reviews.map((r) => ({
+          author: r.user?.name ?? 'Guest',
+          rating: r.rating,
+          comment: r.comment,
+          ownerReply: r.ownerReply,
+          isVerifiedStay: r.isVerifiedStay,
+          createdAt: r.createdAt.toISOString().slice(0, 10),
+        })),
+      };
+    }
+    if (name === 'getMyBookings') {
+      if (!params.userId) return { error: 'User must be logged in to view bookings.' };
+      const bookings = await prisma.booking.findMany({
+        where: {
+          guestId: params.userId,
+          ...(args.status ? { status: String(args.status).toUpperCase() as any } : {}),
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 5,
+        include: {
+          listing: { select: { title: true, city: true } },
+          payment: { select: { status: true, provider: true } },
+        },
+      });
+      return {
+        bookings: bookings.map((b) => ({
+          id: b.id,
+          listingTitle: b.listing.title,
+          city: b.listing.city,
+          unitLabel: b.unitLabel,
+          checkIn: b.checkIn.toISOString().slice(0, 10),
+          checkOut: b.checkOut.toISOString().slice(0, 10),
+          totalPrice: Number(b.totalPrice),
+          currency: b.currency,
+          status: b.status,
+          paymentStatus: b.payment?.status ?? 'UNPAID',
+          paymentProvider: b.payment?.provider ?? null,
+        })),
+      };
     }
     if (name === 'checkAvailability') {
       const checkIn = args.checkIn ? new Date(args.checkIn) : new Date();
@@ -884,13 +1084,45 @@ export const runAgentChat = async (params: {
     if (name === 'prepareBooking') {
       const l = await prisma.listing.findUnique({ where: { id: args.listingId } });
       if (!l) return { error: 'Listing not found' };
+      const unit = args.unitId
+        ? await prisma.buildingUnit.findFirst({
+            where: { id: String(args.unitId), listingId: l.id },
+          })
+        : null;
+      const checkInDate = args.checkIn ? new Date(String(args.checkIn)) : new Date();
+      if (!args.checkIn) checkInDate.setHours(14, 0, 0, 0);
       const nights = Math.max(1, Math.round(args.nights ?? 1));
-      const totalPrice = l.priceUnit === 'night' ? Number(l.price) * nights : Number(l.price);
+      const checkOutDate = args.checkOut
+        ? new Date(String(args.checkOut))
+        : new Date(checkInDate.getTime() + nights * 86400000);
+
+      const overlap = await prisma.booking.count({
+        where: {
+          listingId: l.id,
+          ...(unit ? { unitId: unit.id } : {}),
+          status: { in: ['PENDING', 'CONFIRMED', 'PAID'] },
+          checkIn: { lt: checkOutDate },
+          checkOut: { gt: checkInDate },
+        },
+      });
+      if (overlap > 0) {
+        return {
+          error: 'Selected listing/room already has an active booking on those dates.',
+          available: false,
+        };
+      }
+
+      const unitPrice = unit ? Number(unit.price) : Number(l.price);
+      const totalPrice = l.priceUnit === 'night' ? unitPrice * nights : unitPrice;
+      const unitLabel = unit ? `Floor ${unit.floorNumber} - ${unit.unitNumber}` : undefined;
       pendingAction = {
         type: 'CONFIRM_BOOKING',
-        summary: `Book "${l.title}" (${nights} ${l.priceUnit}) for ${totalPrice.toLocaleString()} ${l.currency}`,
+        summary: `Book "${l.title}"${unitLabel ? ` (${unitLabel})` : ''} (${nights} ${l.priceUnit}) for ${totalPrice.toLocaleString()} ${l.currency}`,
         payload: {
           listingId: l.id,
+          ...(unit ? { unitId: unit.id, unitLabel } : {}),
+          checkIn: checkInDate.toISOString(),
+          checkOut: checkOutDate.toISOString(),
           nights,
           guests: args.guests ?? 1,
           totalPrice,
@@ -1179,6 +1411,7 @@ export const runAgentChat = async (params: {
       content: reply,
       metadata: {
         listingsCount: listings.length,
+        listingIds: listings.map((l) => l.id),
         rideOptionsCount: rideOptions.length,
         pendingAction,
         providerUsed,
