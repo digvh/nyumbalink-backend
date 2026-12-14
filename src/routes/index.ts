@@ -16,6 +16,7 @@ import { driverRouter } from './driverRoutes';
 import { rideRouter } from './rideRoutes';
 import { agentRouter } from './agentRoutes';
 import { ownerAgentRouter } from './ownerAgentRoutes';
+import { rentReminderRouter } from './rentReminderRoutes';
 
 export const apiRouter = Router();
 
@@ -35,3 +36,4 @@ apiRouter.use('/drivers', driverRouter);
 apiRouter.use('/rides', rideRouter);
 apiRouter.use('/agent', agentRouter);
 apiRouter.use('/owner-agent', ownerAgentRouter);
+apiRouter.use('/rent-reminders', rentReminderRouter);

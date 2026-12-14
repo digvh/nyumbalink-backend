@@ -15,6 +15,7 @@ import {
 } from '../services/payments/paymentGateway';
 import { ensurePlatformDefaults } from '../config/seedPlatformDefaults';
 import { logger } from '../utils/logger';
+import { handleBookingPaidForRentReminder } from '../services/rentReminderService';
 import type { InitiatePaymentInput } from '../validators/paymentValidators';
 
 // ------------------------------------------------------------------
@@ -257,6 +258,12 @@ export const mpesaCallback = async (
     logger.info(
       `M-Pesa callback processed for booking ${payment.bookingId} — resultCode=${parsed.resultCode}`
     );
+
+    if (success) {
+      void handleBookingPaidForRentReminder(payment.bookingId).catch((err) =>
+        logger.error('Rent reminder payment sync error (M-Pesa):', err)
+      );
+    }
 
     res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
   } catch (err) {
@@ -588,6 +595,11 @@ export const azampayCallback = async (
           });
         }
       });
+      if (isSuccess) {
+        void handleBookingPaidForRentReminder(bookingId).catch((err) =>
+          logger.error('Rent reminder payment sync error (AzamPay):', err)
+        );
+      }
     }
   } else if (ref.startsWith('RIDE_')) {
     const rideId = ref.replace('RIDE_', '');
@@ -744,6 +756,9 @@ export const pesapalIpn = async (req: Request, res: Response): Promise<void> => 
           data: { status: 'PAID' },
         });
       });
+      void handleBookingPaidForRentReminder(bookingId).catch((err) =>
+        logger.error('Rent reminder payment sync error (Pesapal):', err)
+      );
     }
   } else if (merchantRef.startsWith('RIDE_') && trackingId) {
     const rideId = merchantRef.replace('RIDE_', '');

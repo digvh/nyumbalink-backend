@@ -91,6 +91,21 @@ export const config = {
   routing: {
     orsApiKey: optional('ORS_API_KEY'),
   },
+
+  whatsapp: {
+    accessToken: optional('WHATSAPP_ACCESS_TOKEN'),
+    phoneNumberId: optional('WHATSAPP_PHONE_NUMBER_ID'),
+    verifyToken: optional('WHATSAPP_VERIFY_TOKEN'),
+  },
+
+  email: {
+    resendApiKey: optional('RESEND_API_KEY'),
+    from: optional('EMAIL_FROM') ?? 'NyumbaLink <reminders@nyumbalink.co.tz>',
+  },
+
+  rentScheduler: {
+    pollMs: parseInt(process.env.RENT_REMINDER_POLL_MS ?? '60000', 10),
+  },
 } as const;
 
 /**
@@ -118,6 +133,8 @@ export const serviceStatus = {
   ),
   gemini: Boolean(config.gemini.apiKey),
   sms: Boolean(config.africastalking.username && config.africastalking.apiKey),
+  whatsapp: Boolean(config.whatsapp.accessToken && config.whatsapp.phoneNumberId),
+  email: Boolean(config.email.resendApiKey),
   google: Boolean(config.google.clientId && config.google.clientSecret),
 } as const;
 

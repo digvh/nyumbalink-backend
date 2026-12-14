@@ -5,6 +5,10 @@ import { connectDatabase, disconnectDatabase } from './config/database';
 import { ensurePlatformDefaults } from './config/seedPlatformDefaults';
 import { attachSocketServer } from './config/socket';
 import { logger } from './utils/logger';
+import {
+  startRentReminderScheduler,
+  stopRentReminderScheduler,
+} from './services/rentReminderScheduler';
 
 const startServer = async (): Promise<void> => {
   try {
@@ -16,6 +20,7 @@ const startServer = async (): Promise<void> => {
 
     // Attach Socket.io to the same HTTP server
     attachSocketServer(httpServer);
+    startRentReminderScheduler();
 
     httpServer.listen(config.port, () => {
       logger.info(`🚀 NyumbaLink API running on http://localhost:${config.port}`);
@@ -26,6 +31,7 @@ const startServer = async (): Promise<void> => {
 
     const shutdown = async (signal: string): Promise<void> => {
       logger.warn(`${signal} received — shutting down gracefully`);
+      stopRentReminderScheduler();
       httpServer.close(async () => {
         await disconnectDatabase();
         logger.info('Server closed');
