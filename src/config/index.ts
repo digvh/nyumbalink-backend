@@ -17,19 +17,34 @@ const optional = (key: string): string | undefined => {
 };
 
 const port = parseInt(process.env.PORT ?? '5000', 10);
+const nodeEnv = process.env.NODE_ENV ?? 'development';
+
+const jwtSecret = required('JWT_SECRET', 'dev-jwt-secret-change-me');
+const jwtRefreshSecret = required('JWT_REFRESH_SECRET', 'dev-refresh-secret-change-me');
+const sessionSecret = optional('SESSION_SECRET') ?? 'dev-session-secret-change-me';
+
+if (nodeEnv === 'production') {
+  if (
+    jwtSecret === 'dev-jwt-secret-change-me' ||
+    jwtRefreshSecret === 'dev-refresh-secret-change-me'
+  ) {
+    throw new Error('Production boot blocked: JWT_SECRET and JWT_REFRESH_SECRET must be set to strong secrets.');
+  }
+}
 
 export const config = {
-  env: process.env.NODE_ENV ?? 'development',
+  env: nodeEnv,
   port,
   frontendUrl: (process.env.FRONTEND_URL ?? 'http://localhost:3000').replace(/\/+$/, ''),
   backendUrl: (process.env.BACKEND_URL ?? `http://localhost:${port}`).replace(/\/+$/, ''),
+  corsOrigins: optional('CORS_ORIGINS'),
 
   databaseUrl: required('DATABASE_URL'),
 
   jwt: {
-    secret: required('JWT_SECRET', 'dev-jwt-secret-change-me'),
+    secret: jwtSecret,
     expiresIn: process.env.JWT_EXPIRES_IN ?? '7d',
-    refreshSecret: required('JWT_REFRESH_SECRET', 'dev-refresh-secret-change-me'),
+    refreshSecret: jwtRefreshSecret,
     refreshExpiresIn: process.env.JWT_REFRESH_EXPIRES_IN ?? '30d',
   },
 
@@ -53,6 +68,7 @@ export const config = {
     passkey: optional('MPESA_PASSKEY'),
     env: process.env.MPESA_ENV ?? 'sandbox',
     callbackUrl: optional('MPESA_CALLBACK_URL'),
+    webhookSecret: optional('MPESA_WEBHOOK_SECRET'),
   },
 
    africastalking: {
@@ -67,7 +83,7 @@ export const config = {
     callbackUrl:
       optional('GOOGLE_CALLBACK_URL') ??
       `http://localhost:${port}/api/auth/google/callback`,
-    sessionSecret: optional('SESSION_SECRET') ?? 'dev-session-secret-change-me',
+    sessionSecret,
   },
 
   gemini: {
@@ -121,6 +137,8 @@ export const config = {
 
   rentScheduler: {
     pollMs: parseInt(process.env.RENT_REMINDER_POLL_MS ?? '60000', 10),
+    cronSecret: optional('CRON_SECRET'),
+    deliveryWebhookSecret: optional('DELIVERY_WEBHOOK_SECRET'),
   },
 } as const;
 

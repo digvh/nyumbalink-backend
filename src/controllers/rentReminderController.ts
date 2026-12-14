@@ -1,4 +1,6 @@
+import crypto from 'crypto';
 import { Request, Response } from 'express';
+import { config } from '../config';
 import { prisma } from '../config/database';
 import { AppError } from '../middleware/errorHandler';
 import {
@@ -239,6 +241,17 @@ export const runDispatchSweep = async (req: Request, res: Response): Promise<voi
 };
 
 export const deliveryStatusWebhook = async (req: Request, res: Response): Promise<void> => {
+  const secret = config.rentScheduler.deliveryWebhookSecret;
+  if (secret) {
+    const provided = String(req.headers['x-webhook-secret'] ?? req.query.token ?? '');
+    const a = Buffer.from(provided);
+    const b = Buffer.from(secret);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      res.status(401).json({ success: false, message: 'Invalid webhook secret' });
+      return;
+    }
+  }
+
   const b = req.body as {
     id?: string;
     messageId?: string;

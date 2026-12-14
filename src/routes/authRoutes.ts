@@ -18,7 +18,7 @@ import {
   changePassword,
   linkedMethods,
 } from '../controllers/passwordController';
-import { googleCallback, unlinkGoogle } from '../controllers/googleController';
+import { googleCallback, exchangeGoogleCode, unlinkGoogle } from '../controllers/googleController';
 import {
   requestOwner,
   getOwnerRequest,
@@ -26,6 +26,7 @@ import {
 import { asyncHandler, AppError } from '../middleware/errorHandler';
 import { validate } from '../middleware/validate';
 import { requireAuth } from '../middleware/auth';
+import { authLimiter } from '../middleware/rateLimiters';
 import { serviceStatus } from '../config';
 import {
   registerSchema,
@@ -45,19 +46,21 @@ import { ownerRequestSchema } from '../validators/ownerRequestValidators';
 export const authRouter = Router();
 
 // ---------- Phone OTP ----------
-authRouter.post('/register', validate(registerSchema), asyncHandler(register));
-authRouter.post('/verify-otp', validate(verifyOtpSchema), asyncHandler(verifyOtp));
-authRouter.post('/login', validate(requestOtpSchema), asyncHandler(login));
-authRouter.post('/resend-otp', validate(requestOtpSchema), asyncHandler(resendOtp));
+authRouter.post('/register', authLimiter, validate(registerSchema), asyncHandler(register));
+authRouter.post('/verify-otp', authLimiter, validate(verifyOtpSchema), asyncHandler(verifyOtp));
+authRouter.post('/login', authLimiter, validate(requestOtpSchema), asyncHandler(login));
+authRouter.post('/resend-otp', authLimiter, validate(requestOtpSchema), asyncHandler(resendOtp));
 
 // ---------- Password ----------
 authRouter.post(
   '/register-password',
+  authLimiter,
   validate(passwordRegisterSchema),
   asyncHandler(registerWithPassword)
 );
 authRouter.post(
   '/login-password',
+  authLimiter,
   validate(passwordLoginSchema),
   asyncHandler(loginWithPassword)
 );
@@ -97,6 +100,7 @@ if (serviceStatus.google) {
   );
 }
 
+authRouter.post('/google/exchange', authLimiter, asyncHandler(exchangeGoogleCode));
 authRouter.post('/google/unlink', requireAuth, asyncHandler(unlinkGoogle));
 
 // ---------- Owner requests ----------

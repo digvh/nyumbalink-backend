@@ -5,9 +5,10 @@ import morgan from 'morgan';
 import session from 'express-session';
 import passport from 'passport';
 import path from 'path';
-import { config, isDevelopment } from './config';
+import { config, isDevelopment, isProduction } from './config';
 import { configurePassport } from './config/passport';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler';
+import { apiLimiter } from './middleware/rateLimiters';
 import { apiRouter } from './routes';
 export const createApp = (): Application => {
   const app = express();
@@ -19,14 +20,23 @@ export const createApp = (): Application => {
     })
   );
 
+  const extraOrigins = (config.corsOrigins ?? '')
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+
+  const allowedOrigins = Array.from(
+    new Set([
+      config.frontendUrl,
+      'https://nyumba-link-xi.vercel.app',
+      ...extraOrigins,
+      ...(!isProduction ? ['http://localhost:3000', 'http://localhost:3001'] : []),
+    ])
+  );
+
   app.use(
     cors({
-      origin: [
-        config.frontendUrl,
-        'http://localhost:3000',
-        'http://localhost:3001',
-        /^https:\/\/nyumba-link.*\.vercel\.app$/,
-      ],
+      origin: allowedOrigins,
       credentials: true,
     })
   );
@@ -151,7 +161,7 @@ export const createApp = (): Application => {
     });
   });
 
-  app.use('/api', apiRouter);
+  app.use('/api', apiLimiter, apiRouter);
 
   app.use(notFoundHandler);
   app.use(errorHandler);

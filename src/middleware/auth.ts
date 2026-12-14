@@ -4,6 +4,13 @@ import { verifyAccessToken } from '../utils/jwt';
 import { AppError } from './errorHandler';
 import { prisma } from '../config/database';
 
+// Tracks UNIX epoch seconds before which a user's tokens are invalid (on password change/reset)
+const revokedBeforeSec = new Map<string, number>();
+
+export const revokeUserTokens = (userId: string): void => {
+  revokedBeforeSec.set(userId, Math.floor(Date.now() / 1000));
+};
+
 export const requireAuth = async (
   req: Request,
   _res: Response,
@@ -16,7 +23,12 @@ export const requireAuth = async (
     }
 
     const token = header.slice('Bearer '.length).trim();
-    const payload = verifyAccessToken(token);
+    const payload = verifyAccessToken(token) as { userId: string; role: string; iat?: number };
+
+    const revokedAt = revokedBeforeSec.get(payload.userId);
+    if (revokedAt && payload.iat && payload.iat < revokedAt) {
+      throw new AppError('Session invalidated after password change. Please log in again.', 401);
+    }
 
     const user = await prisma.user.findUnique({
       where: { id: payload.userId },

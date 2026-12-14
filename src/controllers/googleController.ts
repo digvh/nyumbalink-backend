@@ -1,9 +1,38 @@
 // src/controllers/googleController.ts
+import crypto from 'crypto';
 import { Request, Response } from 'express';
 import { prisma } from '../config/database';
 import { AppError } from '../middleware/errorHandler';
 import { signAccessToken, signRefreshToken } from '../utils/jwt';
 import { config } from '../config';
+
+// Short-lived single-use OAuth codes so JWTs are never placed in redirect URL query strings
+const oauthCodeStore = new Map<
+  string,
+  { accessToken: string; refreshToken: string; expiresAt: number }
+>();
+
+export const exchangeGoogleCode = async (
+  req: Request,
+  res: Response
+): Promise<void> => {
+  const code = String((req.body as { code?: string })?.code ?? '').trim();
+  if (!code) {
+    throw new AppError('OAuth exchange code is required', 400);
+  }
+  const entry = oauthCodeStore.get(code);
+  oauthCodeStore.delete(code);
+  if (!entry || entry.expiresAt < Date.now()) {
+    throw new AppError('Invalid or expired Google login code', 400);
+  }
+  res.json({
+    success: true,
+    data: {
+      accessToken: entry.accessToken,
+      refreshToken: entry.refreshToken,
+    },
+  });
+};
 
 /**
  * GET /api/auth/google/callback
@@ -36,9 +65,16 @@ export const googleCallback = async (
   const accessToken = signAccessToken({ userId: user.id, role: user.role });
   const refreshToken = signRefreshToken({ userId: user.id, role: user.role });
 
-  // Ship tokens to the frontend via query string — the frontend
-  // /auth/callback page reads them, stores them, and redirects to /dashboard.
-  const params = new URLSearchParams({ accessToken, refreshToken });
+  // Issue a short-lived single-use exchange code instead of putting JWTs in the URL
+  const code = crypto.randomBytes(24).toString('hex');
+  if (oauthCodeStore.size > 500) oauthCodeStore.clear();
+  oauthCodeStore.set(code, {
+    accessToken,
+    refreshToken,
+    expiresAt: Date.now() + 2 * 60 * 1000,
+  });
+
+  const params = new URLSearchParams({ code });
   res.redirect(`${config.frontendUrl}/auth/callback?${params.toString()}`);
 };
 

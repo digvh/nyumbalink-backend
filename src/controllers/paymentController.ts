@@ -389,6 +389,17 @@ export const mpesaCallback = async (
 ): Promise<void> => {
   // Always respond 200 to Daraja — even on internal error — so it stops retrying
   try {
+    if (config.mpesa.webhookSecret) {
+      const provided = String(req.headers['x-webhook-secret'] ?? req.query.token ?? '');
+      const a = Buffer.from(provided);
+      const b = Buffer.from(config.mpesa.webhookSecret);
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        logger.warn('M-Pesa callback rejected: invalid webhook secret');
+        res.status(401).json({ ResultCode: 1, ResultDesc: 'Unauthorized' });
+        return;
+      }
+    }
+
     const parsed = parseCallback(req.body);
     if (!parsed) {
       logger.warn('M-Pesa callback: malformed body');
@@ -408,9 +419,36 @@ export const mpesaCallback = async (
       return;
     }
 
+    if (payment.status === 'SUCCESS') {
+      res.json({ ResultCode: 0, ResultDesc: 'Already processed' });
+      return;
+    }
+
     const success = parsed.resultCode === '0';
 
     if (success) {
+      // Re-verify directly with Daraja STK Query when live credentials are configured
+      if (serviceStatus.mpesa) {
+        try {
+          const verified = await queryStkStatus(parsed.checkoutRequestId);
+          if (verified.resultCode !== '0') {
+            logger.warn(
+              `M-Pesa callback spoof/mismatch rejected for ${parsed.checkoutRequestId}: Daraja returned ${verified.resultCode}`
+            );
+            res.json({ ResultCode: 0, ResultDesc: 'Rejected unverified' });
+            return;
+          }
+        } catch (verifyErr) {
+          logger.warn(
+            `M-Pesa STK Query verification failed for ${parsed.checkoutRequestId}: ${(verifyErr as Error).message}`
+          );
+          if (!config.mpesa.webhookSecret) {
+            res.json({ ResultCode: 0, ResultDesc: 'Deferred verification' });
+            return;
+          }
+        }
+      }
+
       await markBookingPaidAtomic({
         paymentId: payment.id,
         bookingId: payment.bookingId,

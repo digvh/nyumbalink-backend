@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { Request, Response } from 'express';
 import { Currency, PaymentProvider, RideStatus } from '@prisma/client';
 import { prisma } from '../config/database';
@@ -23,7 +24,7 @@ const serializeRide = (r: any) => ({
 });
 
 const generateStartPin = (): string =>
-  Math.floor(1000 + Math.random() * 9000).toString();
+  crypto.randomInt(1000, 10000).toString();
 
 export const listPublicVehicleTypes = async (
   _req: Request,

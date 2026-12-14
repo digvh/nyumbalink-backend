@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { Request, Response } from 'express';
 import type { AiProvider } from '@prisma/client';
 import { prisma } from '../config/database';
@@ -146,7 +147,7 @@ export const confirmAgentAction = async (req: Request, res: Response): Promise<v
       city,
       vehicleTypeId: chosen.vehicleTypeId,
     });
-    const startPin = Math.floor(1000 + Math.random() * 9000).toString();
+    const startPin = crypto.randomInt(1000, 10000).toString();
 
     const ride = await prisma.ride.create({
       data: {

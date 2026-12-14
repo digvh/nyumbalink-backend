@@ -4,6 +4,7 @@ import bcrypt from 'bcryptjs';
 import { prisma } from '../config/database';
 import { AppError } from '../middleware/errorHandler';
 import { signAccessToken, signRefreshToken } from '../utils/jwt';
+import { revokeUserTokens } from '../middleware/auth';
 import {
   normalizeTanzaniaPhone,
   isValidTanzaniaPhone,
@@ -229,6 +230,7 @@ export const changePassword = async (
     where: { id: user.id },
     data: { passwordHash },
   });
+  revokeUserTokens(user.id);
 
   res.json({
     success: true,
