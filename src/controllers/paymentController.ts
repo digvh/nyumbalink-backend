@@ -1,8 +1,9 @@
+import crypto from 'crypto';
 import { Request, Response } from 'express';
-import { PaymentProvider } from '@prisma/client';
+import { PaymentProvider, Prisma, RentalDurationUnit } from '@prisma/client';
 import { prisma } from '../config/database';
 import { AppError } from '../middleware/errorHandler';
-import { serviceStatus, isDevelopment } from '../config';
+import { config, serviceStatus, isDevelopment } from '../config';
 import { normalizeTanzaniaPhone } from '../utils/helpers';
 import {
   initiateStkPush,
@@ -13,6 +14,19 @@ import {
   getEnabledPaymentProviders,
   initiateProviderCollection,
 } from '../services/payments/paymentGateway';
+import { verifyPesapalTransaction } from '../services/payments/pesapalAdapter';
+import {
+  computeOwnerPaymentSplit,
+  createOwnerPayoutRequest,
+  getCustomerTenantLeases,
+  getOwnedPaymentDetail,
+  getOwnerPaymentLedger,
+  getOwnerPayoutProfile,
+  resolveOwnerPayoutDestination,
+  upsertOwnerPayoutProfile,
+} from '../services/payments/ownerSettlementService';
+import { calculateExpirationDate, calendarDaysRemaining } from '../services/rentDateUtils';
+import { getOrCreateReminderPrefs, scheduleRemindersForAgreement } from '../services/rentReminderService';
 import { ensurePlatformDefaults } from '../config/seedPlatformDefaults';
 import { logger } from '../utils/logger';
 import { handleBookingPaidForRentReminder } from '../services/rentReminderService';
@@ -22,10 +36,184 @@ import type { InitiatePaymentInput } from '../validators/paymentValidators';
 // Helpers
 // ------------------------------------------------------------------
 
-const serializePayment = (p: { amount: unknown; [k: string]: unknown }) => ({
+const serializePayment = (p: {
+  amount: unknown;
+  commissionAmount?: unknown;
+  ownerNetAmount?: unknown;
+  [k: string]: unknown;
+}) => ({
   ...p,
   amount: Number(p.amount),
+  ...(p.commissionAmount !== undefined ? { commissionAmount: Number(p.commissionAmount) } : {}),
+  ...(p.ownerNetAmount !== undefined ? { ownerNetAmount: Number(p.ownerNetAmount) } : {}),
 });
+
+const safeTimingCompare = (a: string, b: string): boolean => {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+};
+
+const markBookingPaidAtomic = async (params: {
+  paymentId: string;
+  bookingId: string;
+  providerRef?: string;
+  receiptUrl?: string | null;
+  metadata?: Record<string, unknown>;
+}) => {
+  await prisma.$transaction(async (tx) => {
+    const existing = await tx.payment.findUnique({ where: { id: params.paymentId } });
+    if (!existing || existing.status === 'SUCCESS') return;
+
+    await tx.payment.update({
+      where: { id: existing.id },
+      data: {
+        status: 'SUCCESS',
+        settlementStatus: 'CREDITED',
+        ...(params.providerRef ? { providerRef: params.providerRef } : {}),
+        ...(params.receiptUrl !== undefined ? { receiptUrl: params.receiptUrl } : {}),
+        ...(params.metadata
+          ? {
+              metadata: {
+                ...(typeof existing.metadata === 'object' && existing.metadata !== null
+                  ? (existing.metadata as Record<string, unknown>)
+                  : {}),
+                ...params.metadata,
+              } as Prisma.InputJsonValue,
+            }
+          : {}),
+      },
+    });
+
+    await tx.booking.update({
+      where: { id: params.bookingId },
+      data: { status: 'PAID' },
+    });
+
+    const booking = await tx.booking.findUnique({
+      where: { id: params.bookingId },
+      include: { listing: { select: { ownerId: true, title: true } } },
+    });
+
+    if (booking) {
+      const net = Number(existing.ownerNetAmount) > 0
+        ? Number(existing.ownerNetAmount)
+        : Number(existing.amount);
+      await tx.notification.createMany({
+        data: [
+          {
+            userId: booking.guestId,
+            type: 'PAYMENT',
+            title: 'Payment confirmed',
+            message: `Your payment of ${Number(existing.amount).toLocaleString()} ${existing.currency} for "${booking.listing.title}" is confirmed.`,
+            link: `/dashboard/guest/bookings`,
+          },
+          {
+            userId: booking.listing.ownerId,
+            type: 'PAYMENT',
+            title: 'Payment credited to your owner account',
+            message: `Received ${Number(existing.amount).toLocaleString()} ${existing.currency} for "${booking.listing.title}". Net owner payout (${net.toLocaleString()} ${existing.currency}) credited to your private payment ledger.`,
+            link: `/dashboard/owner/payments`,
+          },
+        ],
+      });
+    }
+  });
+
+  void handleBookingPaidForRentReminder(params.bookingId).catch((err) =>
+    logger.error('Rent reminder payment sync error:', err)
+  );
+};
+
+const markRentPaymentPaidAtomic = async (rentPaymentId: string, providerRef?: string) => {
+  const rp = await prisma.rentPayment.findUnique({
+    where: { id: rentPaymentId },
+    include: {
+      agreement: {
+        include: {
+          tenant: true,
+          listing: { select: { title: true } },
+          owner: { select: { id: true, name: true, phone: true } },
+        },
+      },
+    },
+  });
+  if (!rp || rp.status === 'PAID') return rp;
+
+  const now = new Date();
+  const ag = rp.agreement;
+  const isEarlyOrOnTime = now.getTime() <= ag.expirationDate.getTime();
+  const newStart = isEarlyOrOnTime ? ag.expirationDate : now;
+  const newEnd = calculateExpirationDate(newStart, rp.durationValue, rp.durationUnit, ag.timezone);
+  const newVersion = ag.periodVersion + 1;
+  const daysLeft = calendarDaysRemaining(newEnd, now, ag.timezone);
+  const nextStatus = daysLeft < 0 ? 'OVERDUE' : daysLeft <= 7 ? 'EXPIRING_SOON' : 'ACTIVE';
+  const prefs = await getOrCreateReminderPrefs(ag.ownerId);
+
+  return prisma.$transaction(async (tx) => {
+    const updatedRp = await tx.rentPayment.update({
+      where: { id: rp.id },
+      data: {
+        status: 'PAID',
+        settlementStatus: 'CREDITED',
+        periodStart: newStart,
+        periodEnd: newEnd,
+        paidAt: now,
+        ...(providerRef ? { providerRef } : {}),
+      },
+    });
+
+    const updatedAg = await tx.rentalAgreement.update({
+      where: { id: ag.id },
+      data: {
+        currentPeriodStart: newStart,
+        expirationDate: newEnd,
+        durationValue: rp.durationValue,
+        durationUnit: rp.durationUnit,
+        rentAmount: rp.amount,
+        outstandingBalance: new Prisma.Decimal(0),
+        status: nextStatus,
+        periodVersion: newVersion,
+        lastPaidAt: now,
+      },
+    });
+
+    await tx.rentReminder.updateMany({
+      where: {
+        agreementId: ag.id,
+        periodVersion: { lt: newVersion },
+        status: { in: ['SCHEDULED', 'PENDING_APPROVAL', 'FAILED', 'PROCESSING'] },
+      },
+      data: {
+        status: 'CANCELLED',
+        cancelledAt: now,
+        cancelReason: `Superseded by verified online rent payment (${rp.id})`,
+      },
+    });
+
+    await scheduleRemindersForAgreement(tx, {
+      agreement: updatedAg,
+      tenant: ag.tenant,
+      listing: ag.listing,
+      owner: ag.owner,
+      prefs,
+      referenceNow: now,
+    });
+
+    await tx.notification.create({
+      data: {
+        userId: ag.ownerId,
+        type: 'PAYMENT',
+        title: 'Tenant Rent Payment Received',
+        message: `${ag.tenant.fullName} paid ${Number(rp.amount).toLocaleString()} ${rp.currency} for "${ag.listing.title}". Net owner payout credited to your private ledger.`,
+        link: '/dashboard/owner/payments',
+      },
+    });
+
+    return updatedRp;
+  });
+};
 
 /**
  * Map a provider selection to the service-availability check.
@@ -75,7 +263,7 @@ export const initiatePayment = async (
 
   const booking = await prisma.booking.findUnique({
     where: { id: bookingId },
-    include: { listing: { select: { title: true } } },
+    include: { listing: { select: { title: true, ownerId: true, city: true } } },
   });
 
   if (!booking) throw new AppError('Booking not found', 404);
@@ -102,13 +290,22 @@ export const initiatePayment = async (
 
   // Reuse or create the payment row
   const phoneSource = rawPhone ?? req.user.phone;
-if (!phoneSource) {
-  throw new AppError(
-    'No phone number on file. Please add a phone number to your profile before paying with M-Pesa.',
-    400
-  );
-}
-const phone = normalizeTanzaniaPhone(phoneSource);
+  if (!phoneSource) {
+    throw new AppError(
+      'No phone number on file. Please add a phone number to your profile before paying with M-Pesa.',
+      400
+    );
+  }
+  const phone = normalizeTanzaniaPhone(phoneSource);
+
+  const [split, destination] = await Promise.all([
+    computeOwnerPaymentSplit({
+      amount: Number(booking.totalPrice),
+      city: booking.listing.city,
+      target: 'BOOKING',
+    }),
+    resolveOwnerPayoutDestination(booking.listing.ownerId),
+  ]);
 
   let payment = await prisma.payment.findUnique({ where: { bookingId } });
   if (payment && payment.status === 'SUCCESS') {
@@ -120,10 +317,16 @@ const phone = normalizeTanzaniaPhone(phoneSource);
       data: {
         bookingId,
         userId: req.user.id,
+        recipientOwnerId: booking.listing.ownerId,
         amount: booking.totalPrice,
+        commissionRate: split.commissionRate,
+        commissionAmount: new Prisma.Decimal(split.commissionAmount),
+        ownerNetAmount: new Prisma.Decimal(split.ownerNetAmount),
+        payoutDestination: destination as unknown as Prisma.InputJsonValue,
         currency: booking.currency,
         provider,
         status: 'PENDING',
+        settlementStatus: 'PENDING_SETTLEMENT',
         phoneNumber: phone,
       },
     });
@@ -131,8 +334,14 @@ const phone = normalizeTanzaniaPhone(phoneSource);
     payment = await prisma.payment.update({
       where: { id: payment.id },
       data: {
+        recipientOwnerId: booking.listing.ownerId,
+        commissionRate: split.commissionRate,
+        commissionAmount: new Prisma.Decimal(split.commissionAmount),
+        ownerNetAmount: new Prisma.Decimal(split.ownerNetAmount),
+        payoutDestination: destination as unknown as Prisma.InputJsonValue,
         provider,
         status: 'PENDING',
+        settlementStatus: 'PENDING_SETTLEMENT',
         phoneNumber: phone,
         providerRef: null,
       },
@@ -201,69 +410,39 @@ export const mpesaCallback = async (
 
     const success = parsed.resultCode === '0';
 
-    await prisma.$transaction(async (tx) => {
-      await tx.payment.update({
+    if (success) {
+      await markBookingPaidAtomic({
+        paymentId: payment.id,
+        bookingId: payment.bookingId,
+        receiptUrl: parsed.mpesaReceiptNumber ?? null,
+        metadata: {
+          resultCode: parsed.resultCode,
+          resultDesc: parsed.resultDesc,
+          mpesaReceiptNumber: parsed.mpesaReceiptNumber,
+          transactionDate: parsed.transactionDate,
+          callbackPhone: parsed.phoneNumber,
+        },
+      });
+    } else {
+      await prisma.payment.update({
         where: { id: payment.id },
         data: {
-          status: success ? 'SUCCESS' : 'FAILED',
-          receiptUrl: success ? parsed.mpesaReceiptNumber ?? null : null,
+          status: 'FAILED',
+          settlementStatus: 'FAILED',
           metadata: {
             ...(typeof payment.metadata === 'object' && payment.metadata !== null
               ? (payment.metadata as Record<string, unknown>)
               : {}),
             resultCode: parsed.resultCode,
             resultDesc: parsed.resultDesc,
-            mpesaReceiptNumber: parsed.mpesaReceiptNumber,
-            transactionDate: parsed.transactionDate,
-            callbackPhone: parsed.phoneNumber,
           },
         },
       });
-
-      if (success) {
-        await tx.booking.update({
-          where: { id: payment.bookingId },
-          data: { status: 'PAID' },
-        });
-
-        // Notify the guest + owner
-        const booking = await tx.booking.findUnique({
-          where: { id: payment.bookingId },
-          include: { listing: { select: { ownerId: true, title: true } } },
-        });
-
-        if (booking) {
-          await tx.notification.createMany({
-            data: [
-              {
-                userId: booking.guestId,
-                type: 'PAYMENT',
-                title: 'Payment received',
-                message: `Your payment of ${Number(payment.amount).toLocaleString()} ${payment.currency} was successful. Receipt: ${parsed.mpesaReceiptNumber ?? 'n/a'}`,
-                link: `/bookings/${booking.id}`,
-              },
-              {
-                userId: booking.listing.ownerId,
-                type: 'PAYMENT',
-                title: 'Guest paid',
-                message: `A guest paid for "${booking.listing.title}". Booking is now PAID.`,
-                link: `/bookings/${booking.id}`,
-              },
-            ],
-          });
-        }
-      }
-    });
+    }
 
     logger.info(
       `M-Pesa callback processed for booking ${payment.bookingId} — resultCode=${parsed.resultCode}`
     );
-
-    if (success) {
-      void handleBookingPaidForRentReminder(payment.bookingId).catch((err) =>
-        logger.error('Rent reminder payment sync error (M-Pesa):', err)
-      );
-    }
 
     res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
   } catch (err) {
@@ -393,7 +572,7 @@ export const getPaymentForBooking = async (
 
   const isGuest = booking.guestId === req.user.id;
   const isOwner = booking.listing.ownerId === req.user.id;
-  const isAdmin = req.user.role === 'ADMIN';
+  const isAdmin = req.user.role === 'ADMIN' || req.user.role === 'SUPER_ADMIN';
   if (!isGuest && !isOwner && !isAdmin) {
     throw new AppError('You do not have access to this payment', 403);
   }
@@ -481,9 +660,28 @@ export const initiateAzamPay = async (
   const normalizedPhone = normalizeTanzaniaPhone(phone);
 
   if (targetType === 'BOOKING') {
-    const booking = await prisma.booking.findUnique({ where: { id: targetId } });
+    const booking = await prisma.booking.findUnique({
+      where: { id: targetId },
+      include: { listing: { select: { ownerId: true, title: true, city: true } } },
+    });
     if (!booking) throw new AppError('Booking not found', 404);
     if (booking.guestId !== req.user.id) throw new AppError('Forbidden', 403);
+    if (booking.status === 'CANCELLED') throw new AppError('Booking is cancelled', 400);
+    if (booking.status === 'PAID' || booking.status === 'COMPLETED') {
+      throw new AppError('Booking has already been paid', 400);
+    }
+    if (booking.status !== 'CONFIRMED') {
+      throw new AppError('Booking must be confirmed by the owner before payment', 400);
+    }
+
+    const [split, destination] = await Promise.all([
+      computeOwnerPaymentSplit({
+        amount: Number(booking.totalPrice),
+        city: booking.listing.city,
+        target: 'BOOKING',
+      }),
+      resolveOwnerPayoutDestination(booking.listing.ownerId),
+    ]);
 
     const externalId = `BOOKING_${booking.id}`;
     const result = await initiateProviderCollection('AZAMPAY', {
@@ -497,18 +695,30 @@ export const initiateAzamPay = async (
     const payment = await prisma.payment.upsert({
       where: { bookingId: booking.id },
       update: {
+        recipientOwnerId: booking.listing.ownerId,
+        commissionRate: split.commissionRate,
+        commissionAmount: new Prisma.Decimal(split.commissionAmount),
+        ownerNetAmount: new Prisma.Decimal(split.ownerNetAmount),
+        payoutDestination: destination as unknown as Prisma.InputJsonValue,
         provider: 'AZAMPAY',
         status: result.status === 'FAILED' ? 'FAILED' : 'PENDING',
+        settlementStatus: result.status === 'FAILED' ? 'FAILED' : 'PENDING_SETTLEMENT',
         providerRef: result.providerRef ?? externalId,
         phoneNumber: normalizedPhone,
       },
       create: {
         bookingId: booking.id,
         userId: req.user.id,
+        recipientOwnerId: booking.listing.ownerId,
         amount: booking.totalPrice,
+        commissionRate: split.commissionRate,
+        commissionAmount: new Prisma.Decimal(split.commissionAmount),
+        ownerNetAmount: new Prisma.Decimal(split.ownerNetAmount),
+        payoutDestination: destination as unknown as Prisma.InputJsonValue,
         currency: booking.currency,
         provider: 'AZAMPAY',
         status: result.status === 'FAILED' ? 'FAILED' : 'PENDING',
+        settlementStatus: result.status === 'FAILED' ? 'FAILED' : 'PENDING_SETTLEMENT',
         providerRef: result.providerRef ?? externalId,
         phoneNumber: normalizedPhone,
       },
@@ -520,6 +730,8 @@ export const initiateAzamPay = async (
       data: {
         status: result.status,
         providerRef: result.providerRef,
+        sandboxMode: !serviceStatus.azampay,
+        recipientOwner: destination.ownerName,
         payment: serializePayment(payment),
       },
     });
@@ -563,6 +775,20 @@ export const azampayCallback = async (
   req: Request,
   res: Response
 ): Promise<void> => {
+  if (config.azampay.webhookSecret) {
+    const provided = String(
+      req.headers['x-azampay-signature'] ??
+        req.headers['x-webhook-secret'] ??
+        req.headers.authorization?.replace(/^Bearer\s+/i, '') ??
+        ''
+    );
+    if (!provided || !safeTimingCompare(provided, config.azampay.webhookSecret)) {
+      throw new AppError('Invalid AzamPay webhook signature', 401);
+    }
+  } else if (!serviceStatus.azampay && !isDevelopment) {
+    throw new AppError('AzamPay webhook verification secret not configured', 403);
+  }
+
   const payload = req.body as {
     utilityref?: string;
     externalId?: string;
@@ -578,28 +804,35 @@ export const azampayCallback = async (
   if (ref.startsWith('BOOKING_')) {
     const bookingId = ref.replace('BOOKING_', '');
     const existing = await prisma.payment.findUnique({ where: { bookingId } });
-    if (existing && existing.status !== 'SUCCESS') {
-      await prisma.$transaction(async (tx) => {
-        await tx.payment.update({
+    if (existing && existing.status === 'PENDING') {
+      if (isSuccess) {
+        await markBookingPaidAtomic({
+          paymentId: existing.id,
+          bookingId,
+          providerRef: payload.transactionId ?? existing.providerRef ?? undefined,
+          metadata: payload as Record<string, unknown>,
+        });
+      } else {
+        await prisma.payment.update({
           where: { id: existing.id },
           data: {
-            status: isSuccess ? 'SUCCESS' : 'FAILED',
+            status: 'FAILED',
+            settlementStatus: 'FAILED',
             providerRef: payload.transactionId ?? existing.providerRef,
-            metadata: payload as any,
+            metadata: payload as Prisma.InputJsonValue,
           },
         });
-        if (isSuccess) {
-          await tx.booking.update({
-            where: { id: bookingId },
-            data: { status: 'PAID' },
-          });
-        }
-      });
-      if (isSuccess) {
-        void handleBookingPaidForRentReminder(bookingId).catch((err) =>
-          logger.error('Rent reminder payment sync error (AzamPay):', err)
-        );
       }
+    }
+  } else if (ref.startsWith('RENT_')) {
+    const rentPaymentId = ref.replace('RENT_', '');
+    if (isSuccess) {
+      await markRentPaymentPaidAtomic(rentPaymentId, payload.transactionId);
+    } else {
+      await prisma.rentPayment.updateMany({
+        where: { id: rentPaymentId, status: 'PENDING' },
+        data: { status: 'FAILED', settlementStatus: 'FAILED' },
+      });
     }
   } else if (ref.startsWith('RIDE_')) {
     const rideId = ref.replace('RIDE_', '');
@@ -648,10 +881,26 @@ export const initiatePesapal = async (
   if (targetType === 'BOOKING') {
     const booking = await prisma.booking.findUnique({
       where: { id: targetId },
-      include: { listing: { select: { title: true } } },
+      include: { listing: { select: { title: true, ownerId: true, city: true } } },
     });
     if (!booking) throw new AppError('Booking not found', 404);
     if (booking.guestId !== req.user.id) throw new AppError('Forbidden', 403);
+    if (booking.status === 'CANCELLED') throw new AppError('Booking is cancelled', 400);
+    if (booking.status === 'PAID' || booking.status === 'COMPLETED') {
+      throw new AppError('Booking has already been paid', 400);
+    }
+    if (booking.status !== 'CONFIRMED') {
+      throw new AppError('Booking must be confirmed by the owner before payment', 400);
+    }
+
+    const [split, destination] = await Promise.all([
+      computeOwnerPaymentSplit({
+        amount: Number(booking.totalPrice),
+        city: booking.listing.city,
+        target: 'BOOKING',
+      }),
+      resolveOwnerPayoutDestination(booking.listing.ownerId),
+    ]);
 
     const externalId = `BOOKING_${booking.id}`;
     const result = await initiateProviderCollection('PESAPAL', {
@@ -666,18 +915,30 @@ export const initiatePesapal = async (
     const payment = await prisma.payment.upsert({
       where: { bookingId: booking.id },
       update: {
+        recipientOwnerId: booking.listing.ownerId,
+        commissionRate: split.commissionRate,
+        commissionAmount: new Prisma.Decimal(split.commissionAmount),
+        ownerNetAmount: new Prisma.Decimal(split.ownerNetAmount),
+        payoutDestination: destination as unknown as Prisma.InputJsonValue,
         provider: 'PESAPAL',
         status: result.status === 'FAILED' ? 'FAILED' : 'PENDING',
+        settlementStatus: result.status === 'FAILED' ? 'FAILED' : 'PENDING_SETTLEMENT',
         providerRef: result.providerRef ?? externalId,
         phoneNumber: payerPhone || null,
       },
       create: {
         bookingId: booking.id,
         userId: req.user.id,
+        recipientOwnerId: booking.listing.ownerId,
         amount: booking.totalPrice,
+        commissionRate: split.commissionRate,
+        commissionAmount: new Prisma.Decimal(split.commissionAmount),
+        ownerNetAmount: new Prisma.Decimal(split.ownerNetAmount),
+        payoutDestination: destination as unknown as Prisma.InputJsonValue,
         currency: booking.currency,
         provider: 'PESAPAL',
         status: result.status === 'FAILED' ? 'FAILED' : 'PENDING',
+        settlementStatus: result.status === 'FAILED' ? 'FAILED' : 'PENDING_SETTLEMENT',
         providerRef: result.providerRef ?? externalId,
         phoneNumber: payerPhone || null,
       },
@@ -690,6 +951,8 @@ export const initiatePesapal = async (
         status: result.status,
         providerRef: result.providerRef,
         redirectUrl: result.redirectUrl,
+        sandboxMode: !serviceStatus.pesapal,
+        recipientOwner: destination.ownerName,
         payment: serializePayment(payment),
       },
     });
@@ -742,25 +1005,39 @@ export const pesapalIpn = async (req: Request, res: Response): Promise<void> => 
     req.query.OrderTrackingId ?? req.body?.OrderTrackingId ?? ''
   );
 
+  if (!trackingId || !merchantRef) {
+    res.json({ orderNotificationType: 'IPNCHANGE', orderTrackingId: trackingId, status: 200 });
+    return;
+  }
+
+  // When Pesapal API credentials are configured, verify transaction completion server-to-server!
+  if (serviceStatus.pesapal) {
+    const cfg = await prisma.paymentProviderConfig.findUnique({ where: { provider: 'PESAPAL' } });
+    const mode = cfg?.mode === 'live' ? 'live' : 'sandbox';
+    const verification = await verifyPesapalTransaction(trackingId, mode);
+    if (!verification.verified || !verification.completed) {
+      logger.warn(`Pesapal IPN rejected or incomplete for ${merchantRef} (${trackingId}): ${verification.statusDescription}`);
+      res.json({ orderNotificationType: 'IPNCHANGE', orderTrackingId: trackingId, status: 200 });
+      return;
+    }
+  } else if (!isDevelopment) {
+    throw new AppError('Pesapal IPN verification requires configured credentials in production', 403);
+  }
+
   if (merchantRef.startsWith('BOOKING_')) {
     const bookingId = merchantRef.replace('BOOKING_', '');
     const existing = await prisma.payment.findUnique({ where: { bookingId } });
-    if (existing && existing.status !== 'SUCCESS' && trackingId) {
-      await prisma.$transaction(async (tx) => {
-        await tx.payment.update({
-          where: { id: existing.id },
-          data: { status: 'SUCCESS', providerRef: trackingId },
-        });
-        await tx.booking.update({
-          where: { id: bookingId },
-          data: { status: 'PAID' },
-        });
+    if (existing && existing.status === 'PENDING') {
+      await markBookingPaidAtomic({
+        paymentId: existing.id,
+        bookingId,
+        providerRef: trackingId,
       });
-      void handleBookingPaidForRentReminder(bookingId).catch((err) =>
-        logger.error('Rent reminder payment sync error (Pesapal):', err)
-      );
     }
-  } else if (merchantRef.startsWith('RIDE_') && trackingId) {
+  } else if (merchantRef.startsWith('RENT_')) {
+    const rentPaymentId = merchantRef.replace('RENT_', '');
+    await markRentPaymentPaidAtomic(rentPaymentId, trackingId);
+  } else if (merchantRef.startsWith('RIDE_')) {
     const rideId = merchantRef.replace('RIDE_', '');
     const ride = await prisma.ride.findUnique({ where: { id: rideId } });
     if (ride && ride.paymentStatus !== 'SUCCESS') {
@@ -776,4 +1053,308 @@ export const pesapalIpn = async (req: Request, res: Response): Promise<void> => 
   }
 
   res.json({ orderNotificationType: 'IPNCHANGE', orderTrackingId: trackingId, status: 200 });
+};
+
+// ------------------------------------------------------------------
+// POST /api/payments/sandbox/confirm — strictly guarded sandbox-only confirmation
+// Never works when provider is in LIVE mode or live credentials are active!
+// ------------------------------------------------------------------
+export const sandboxConfirmPayment = async (
+  req: Request,
+  res: Response
+): Promise<void> => {
+  if (!req.user) throw new AppError('Authentication required', 401);
+  const { targetType, targetId } = req.body as {
+    targetType: 'BOOKING' | 'RENT';
+    targetId: string;
+  };
+
+  if (targetType === 'BOOKING') {
+    const booking = await prisma.booking.findUnique({
+      where: { id: targetId },
+      include: { listing: { select: { ownerId: true, city: true } }, payment: true },
+    });
+    if (!booking) throw new AppError('Booking not found', 404);
+    if (booking.guestId !== req.user.id) {
+      throw new AppError('You can only complete your own booking payment', 403);
+    }
+    if (booking.status !== 'CONFIRMED') {
+      throw new AppError('Booking must be confirmed by the owner before payment', 400);
+    }
+    if (!booking.payment) {
+      throw new AppError('Initiate payment checkout first', 400);
+    }
+
+    const cfg = await prisma.paymentProviderConfig.findUnique({
+      where: { provider: booking.payment.provider },
+    });
+    const isLiveConfigured =
+      (booking.payment.provider === 'AZAMPAY' && serviceStatus.azampay) ||
+      (booking.payment.provider === 'PESAPAL' && serviceStatus.pesapal) ||
+      (booking.payment.provider === 'MPESA' && serviceStatus.mpesa);
+
+    if (cfg?.mode === 'live' || isLiveConfigured) {
+      throw new AppError(
+        'Sandbox confirmation is disabled when live payment credentials or LIVE mode are active.',
+        403
+      );
+    }
+
+    const ref = `SBX-${Date.now().toString().slice(-8)}`;
+    await markBookingPaidAtomic({
+      paymentId: booking.payment.id,
+      bookingId: booking.id,
+      providerRef: ref,
+      receiptUrl: ref,
+      metadata: { sandboxConfirmed: true, confirmedBy: req.user.id },
+    });
+
+    const updated = await prisma.payment.findUnique({ where: { id: booking.payment.id } });
+    res.json({
+      success: true,
+      message: 'Sandbox payment confirmed and credited to the property owner.',
+      data: { payment: updated ? serializePayment(updated) : null, receipt: ref },
+    });
+    return;
+  }
+
+  if (targetType === 'RENT') {
+    const rp = await prisma.rentPayment.findUnique({
+      where: { id: targetId },
+      include: { agreement: { include: { tenant: true } } },
+    });
+    if (!rp) throw new AppError('Rent payment record not found', 404);
+
+    const user = await prisma.user.findUnique({
+      where: { id: req.user.id },
+      select: { phone: true, email: true },
+    });
+    const userPhone = user?.phone ? normalizeTanzaniaPhone(user.phone) : null;
+    const isTenant =
+      rp.agreement.tenant.guestUserId === req.user.id ||
+      (userPhone && rp.agreement.tenant.phone === userPhone) ||
+      (user?.email && rp.agreement.tenant.email === user.email.toLowerCase());
+    if (!isTenant && rp.ownerId !== req.user.id) {
+      throw new AppError('You do not have permission for this rent payment', 403);
+    }
+
+    const cfg = await prisma.paymentProviderConfig.findUnique({
+      where: { provider: rp.provider },
+    });
+    const isLiveConfigured =
+      (rp.provider === 'AZAMPAY' && serviceStatus.azampay) ||
+      (rp.provider === 'PESAPAL' && serviceStatus.pesapal) ||
+      (rp.provider === 'MPESA' && serviceStatus.mpesa);
+    if (cfg?.mode === 'live' || isLiveConfigured) {
+      throw new AppError(
+        'Sandbox confirmation is disabled when live payment credentials or LIVE mode are active.',
+        403
+      );
+    }
+
+    const ref = `SBX-RENT-${Date.now().toString().slice(-7)}`;
+    const updated = await markRentPaymentPaidAtomic(rp.id, ref);
+    res.json({
+      success: true,
+      message: 'Sandbox rent renewal payment credited to the owner and schedule recalculated.',
+      data: { rentPayment: updated ? serializePayment(updated as unknown as { amount: unknown }) : null, receipt: ref },
+    });
+    return;
+  }
+
+  throw new AppError('Unsupported targetType', 400);
+};
+
+// ------------------------------------------------------------------
+// Customer Self-Service Rent Renewal Portal
+// ------------------------------------------------------------------
+export const getMyRentLeases = async (req: Request, res: Response): Promise<void> => {
+  if (!req.user) throw new AppError('Authentication required', 401);
+  const leases = await getCustomerTenantLeases(req.user.id);
+  res.json({ success: true, data: { leases } });
+};
+
+export const initiateRentPayment = async (req: Request, res: Response): Promise<void> => {
+  if (!req.user) throw new AppError('Authentication required', 401);
+  const { agreementId, durationValue, durationUnit, provider, phone, method, email } =
+    req.body as {
+      agreementId: string;
+      durationValue: number;
+      durationUnit: RentalDurationUnit;
+      provider: 'AZAMPAY' | 'PESAPAL' | 'MPESA';
+      phone?: string;
+      method?: string;
+      email?: string;
+    };
+
+  if (!agreementId || !durationValue || durationValue <= 0) {
+    throw new AppError('agreementId and positive durationValue are required', 400);
+  }
+
+  const ag = await prisma.rentalAgreement.findUnique({
+    where: { id: agreementId },
+    include: {
+      tenant: true,
+      listing: { select: { id: true, title: true, city: true } },
+    },
+  });
+  if (!ag) throw new AppError('Rental agreement not found', 404);
+
+  const payerUser = await prisma.user.findUnique({
+    where: { id: req.user.id },
+    select: { phone: true, email: true },
+  });
+  const payerPhoneNorm = payerUser?.phone ? normalizeTanzaniaPhone(payerUser.phone) : null;
+  const isThisTenant =
+    ag.tenant.guestUserId === req.user.id ||
+    (payerPhoneNorm && ag.tenant.phone === payerPhoneNorm) ||
+    (payerUser?.email && ag.tenant.email === payerUser.email.toLowerCase());
+
+  if (!isThisTenant) {
+    throw new AppError('You can only pay rent for your own tenancy agreement', 403);
+  }
+
+  // Server computes exact total rent for requested renewal duration (never trusts client price!)
+  const monthlyEquivalent =
+    ag.durationUnit === 'YEARS'
+      ? Number(ag.rentAmount) / (ag.durationValue * 12)
+      : ag.durationUnit === 'MONTHS'
+      ? Number(ag.rentAmount) / ag.durationValue
+      : (Number(ag.rentAmount) / ag.durationValue) * 30;
+  const requestedMonths =
+    durationUnit === 'YEARS'
+      ? durationValue * 12
+      : durationUnit === 'MONTHS'
+      ? durationValue
+      : durationValue / 30;
+  const serverAmount = Math.max(1000, Math.round(monthlyEquivalent * requestedMonths));
+
+  const [split, destination] = await Promise.all([
+    computeOwnerPaymentSplit({ amount: serverAmount, city: ag.listing.city, target: 'BOOKING' }),
+    resolveOwnerPayoutDestination(ag.ownerId),
+  ]);
+
+  const now = new Date();
+  const pendingPeriodEnd = calculateExpirationDate(
+    now.getTime() <= ag.expirationDate.getTime() ? ag.expirationDate : now,
+    durationValue,
+    durationUnit,
+    ag.timezone
+  );
+
+  const rp = await prisma.rentPayment.create({
+    data: {
+      agreementId: ag.id,
+      ownerId: ag.ownerId,
+      tenantId: ag.tenantId,
+      amount: new Prisma.Decimal(serverAmount),
+      commissionRate: split.commissionRate,
+      commissionAmount: new Prisma.Decimal(split.commissionAmount),
+      ownerNetAmount: new Prisma.Decimal(split.ownerNetAmount),
+      payoutDestination: destination as unknown as Prisma.InputJsonValue,
+      currency: ag.currency,
+      durationValue,
+      durationUnit,
+      periodStart: now.getTime() <= ag.expirationDate.getTime() ? ag.expirationDate : now,
+      periodEnd: pendingPeriodEnd,
+      provider,
+      status: 'PENDING',
+      settlementStatus: 'PENDING_SETTLEMENT',
+      notes: `Self-service rent renewal via ${provider}`,
+    },
+  });
+
+  const externalId = `RENT_${rp.id}`;
+  const cleanPhone = normalizeTanzaniaPhone(phone || payerUser?.phone || ag.tenant.phone);
+  const cleanEmail = email?.trim() || payerUser?.email || ag.tenant.email || 'guest@nyumbalink.co.tz';
+
+  let gatewayRes;
+  if (provider === 'PESAPAL') {
+    gatewayRes = await initiateProviderCollection('PESAPAL', {
+      amount: serverAmount,
+      currency: ag.currency,
+      phoneNumber: cleanPhone,
+      email: cleanEmail,
+      description: `NyumbaLink Rent Renewal — ${ag.listing.title}`,
+      externalId,
+      callbackUrl: `${config.frontendUrl}/dashboard/guest/rent`,
+    });
+  } else {
+    gatewayRes = await initiateProviderCollection('AZAMPAY', {
+      amount: serverAmount,
+      currency: ag.currency,
+      phoneNumber: cleanPhone,
+      externalId,
+      method: method ?? (provider === 'MPESA' ? 'Mpesa' : undefined),
+    });
+  }
+
+  await prisma.rentPayment.update({
+    where: { id: rp.id },
+    data: { providerRef: gatewayRes.providerRef ?? externalId },
+  });
+
+  const isLiveConfigured =
+    (provider === 'PESAPAL' && serviceStatus.pesapal) ||
+    (provider !== 'PESAPAL' && serviceStatus.azampay);
+
+  res.status(201).json({
+    success: gatewayRes.status !== 'FAILED',
+    message: gatewayRes.message,
+    data: {
+      rentPaymentId: rp.id,
+      amount: serverAmount,
+      currency: ag.currency,
+      recipientOwner: destination.ownerName,
+      provider,
+      providerRef: gatewayRes.providerRef ?? externalId,
+      redirectUrl: gatewayRes.redirectUrl,
+      sandboxMode: !isLiveConfigured,
+    },
+  });
+};
+
+// ------------------------------------------------------------------
+// Private Owner Payment Ledger, Payout Account & Withdrawals
+// Strictly scoped to req.user.id — NO owner can see another owner's data!
+// ------------------------------------------------------------------
+export const ownerLedger = async (req: Request, res: Response): Promise<void> => {
+  if (!req.user) throw new AppError('Authentication required', 401);
+  const data = await getOwnerPaymentLedger(req.user.id);
+  res.json({ success: true, data });
+};
+
+export const ownerGetPayoutProfile = async (req: Request, res: Response): Promise<void> => {
+  if (!req.user) throw new AppError('Authentication required', 401);
+  const data = await getOwnerPayoutProfile(req.user.id);
+  res.json({ success: true, data });
+};
+
+export const ownerSavePayoutProfile = async (req: Request, res: Response): Promise<void> => {
+  if (!req.user) throw new AppError('Authentication required', 401);
+  const profile = await upsertOwnerPayoutProfile(req.user.id, req.body);
+  res.json({
+    success: true,
+    message: 'Your private payout destination has been saved and verified.',
+    data: { profile },
+  });
+};
+
+export const ownerRequestPayout = async (req: Request, res: Response): Promise<void> => {
+  if (!req.user) throw new AppError('Authentication required', 401);
+  const payout = await createOwnerPayoutRequest(req.user.id, {
+    amount: Number(req.body.amount),
+    note: req.body.note,
+  });
+  res.status(201).json({
+    success: true,
+    message: `Payout request ${payout.reference} submitted to ${payout.networkOrBank}.`,
+    data: { payout },
+  });
+};
+
+export const ownerPaymentItemDetail = async (req: Request, res: Response): Promise<void> => {
+  if (!req.user) throw new AppError('Authentication required', 401);
+  const payment = await getOwnedPaymentDetail(req.user.id, req.params.paymentId);
+  res.json({ success: true, data: { payment } });
 };

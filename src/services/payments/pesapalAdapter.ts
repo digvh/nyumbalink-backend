@@ -132,3 +132,67 @@ export const pesapalAdapter: PaymentProviderAdapter = {
     };
   },
 };
+
+export const verifyPesapalTransaction = async (
+  orderTrackingId: string,
+  mode: 'sandbox' | 'live' = 'sandbox'
+): Promise<{
+  verified: boolean;
+  completed: boolean;
+  amount?: number;
+  currency?: string;
+  merchantReference?: string;
+  paymentMethod?: string;
+  confirmationCode?: string;
+  statusDescription?: string;
+}> => {
+  if (!serviceStatus.pesapal) {
+    return { verified: false, completed: false, statusDescription: 'Pesapal keys not configured' };
+  }
+  const baseUrl = PESAPAL_BASE_URLS[mode];
+  const tokenRes = await fetch(`${baseUrl}/api/Auth/RequestToken`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({
+      consumer_key: config.pesapal.consumerKey,
+      consumer_secret: config.pesapal.consumerSecret,
+    }),
+  });
+  if (!tokenRes.ok) return { verified: false, completed: false };
+  const tokenJson = (await tokenRes.json()) as { token?: string };
+  if (!tokenJson.token) return { verified: false, completed: false };
+
+  const statusRes = await fetch(
+    `${baseUrl}/api/Transactions/GetTransactionStatus?orderTrackingId=${encodeURIComponent(orderTrackingId)}`,
+    {
+      headers: {
+        Accept: 'application/json',
+        Authorization: `Bearer ${tokenJson.token}`,
+      },
+    }
+  );
+  if (!statusRes.ok) return { verified: false, completed: false };
+
+  const data = (await statusRes.json()) as {
+    status_code?: number;
+    payment_status_description?: string;
+    amount?: number;
+    currency?: string;
+    merchant_reference?: string;
+    payment_method?: string;
+    confirmation_code?: string;
+  };
+  const desc = (data.payment_status_description ?? '').toLowerCase();
+  const completed = data.status_code === 1 || desc === 'completed';
+
+  return {
+    verified: true,
+    completed,
+    amount: data.amount,
+    currency: data.currency,
+    merchantReference: data.merchant_reference,
+    paymentMethod: data.payment_method,
+    confirmationCode: data.confirmation_code,
+    statusDescription: data.payment_status_description,
+  };
+};

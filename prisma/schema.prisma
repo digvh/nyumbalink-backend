@@ -209,8 +209,11 @@ model User {
   tenantProfiles   Tenant[]               @relation("GuestTenantProfiles")
   rentalAgreements RentalAgreement[]      @relation("OwnerRentalAgreements")
   rentPayments     RentPayment[]          @relation("OwnerRentPayments")
-  reminderPrefs    RentReminderPreference?
-  rentReminders    RentReminder[]         @relation("OwnerRentReminders")
+  reminderPrefs      RentReminderPreference?
+  rentReminders      RentReminder[]         @relation("OwnerRentReminders")
+  receivedPayments   Payment[]              @relation("OwnerReceivedPayments")
+  ownerPayoutProfile OwnerPayoutProfile?
+  ownerPayouts       OwnerPayout[]
 
   @@index([phone])
   @@index([email])
@@ -345,24 +348,32 @@ model BuildingUnit {
 }
 
 model Payment {
-  id          String          @id @default(cuid())
-  bookingId   String          @unique
-  userId      String
-  amount      Decimal         @db.Decimal(12, 2)
-  currency    Currency        @default(TZS)
-  provider    PaymentProvider
-  status      PaymentStatus   @default(PENDING)
-  providerRef String?
-  phoneNumber String?
-  receiptUrl  String?
-  metadata    Json?
-  createdAt   DateTime        @default(now())
-  updatedAt   DateTime        @updatedAt
+  id                 String          @id @default(cuid())
+  bookingId          String          @unique
+  userId             String
+  recipientOwnerId   String?
+  amount             Decimal         @db.Decimal(12, 2)
+  commissionRate     Float           @default(10)
+  commissionAmount   Decimal         @default(0) @db.Decimal(12, 2)
+  ownerNetAmount     Decimal         @default(0) @db.Decimal(12, 2)
+  currency           Currency        @default(TZS)
+  provider           PaymentProvider
+  status             PaymentStatus   @default(PENDING)
+  settlementStatus   String          @default("PENDING_SETTLEMENT")
+  payoutDestination  Json?
+  providerRef        String?
+  phoneNumber        String?
+  receiptUrl         String?
+  metadata           Json?
+  createdAt          DateTime        @default(now())
+  updatedAt          DateTime        @updatedAt
 
-  booking Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
-  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  booking        Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  user           User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  recipientOwner User?   @relation("OwnerReceivedPayments", fields: [recipientOwnerId], references: [id], onDelete: SetNull)
 
   @@index([userId])
+  @@index([recipientOwnerId, status])
   @@index([status])
   @@index([providerRef])
 }
@@ -874,24 +885,29 @@ model RentalAgreement {
 }
 
 model RentPayment {
-  id            String             @id @default(cuid())
-  agreementId   String
-  ownerId       String
-  tenantId      String
-  bookingId     String?            @unique
-  amount        Decimal            @db.Decimal(12, 2)
-  currency      Currency           @default(TZS)
-  durationValue Int
-  durationUnit  RentalDurationUnit @default(MONTHS)
-  periodStart   DateTime
-  periodEnd     DateTime
-  provider      PaymentProvider    @default(CASH)
-  status        RentPaymentStatus  @default(PAID)
-  providerRef   String?
-  paidAt        DateTime?
-  notes         String?
-  createdAt     DateTime           @default(now())
-  updatedAt     DateTime           @updatedAt
+  id                String             @id @default(cuid())
+  agreementId       String
+  ownerId           String
+  tenantId          String
+  bookingId         String?            @unique
+  amount            Decimal            @db.Decimal(12, 2)
+  commissionRate    Float              @default(0)
+  commissionAmount  Decimal            @default(0) @db.Decimal(12, 2)
+  ownerNetAmount    Decimal            @default(0) @db.Decimal(12, 2)
+  currency          Currency           @default(TZS)
+  durationValue     Int
+  durationUnit      RentalDurationUnit @default(MONTHS)
+  periodStart       DateTime
+  periodEnd         DateTime
+  provider          PaymentProvider    @default(CASH)
+  status            RentPaymentStatus  @default(PAID)
+  settlementStatus  String             @default("CREDITED")
+  payoutDestination Json?
+  providerRef       String?
+  paidAt            DateTime?
+  notes             String?
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
 
   agreement RentalAgreement @relation(fields: [agreementId], references: [id], onDelete: Cascade)
   owner     User            @relation("OwnerRentPayments", fields: [ownerId], references: [id], onDelete: Cascade)
@@ -982,4 +998,42 @@ model RentReminderDeliveryAttempt {
   reminder RentReminder @relation(fields: [reminderId], references: [id], onDelete: Cascade)
 
   @@index([reminderId, attemptedAt])
+}
+
+// ------------------------------------------------------------------
+// Private Owner Payout Profiles & Settlement Ledger
+// ------------------------------------------------------------------
+
+model OwnerPayoutProfile {
+  id            String   @id @default(cuid())
+  ownerId       String   @unique
+  payoutMethod  String   @default("MOBILE_MONEY")
+  networkOrBank String   @default("MPESA")
+  accountName   String
+  accountNumber String
+  isVerified    Boolean  @default(false)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  owner User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+}
+
+model OwnerPayout {
+  id            String       @id @default(cuid())
+  ownerId       String
+  amount        Decimal      @db.Decimal(12, 2)
+  currency      Currency     @default(TZS)
+  payoutMethod  String
+  networkOrBank String
+  accountName   String
+  accountNumber String
+  status        PayoutStatus @default(PENDING)
+  reference     String?
+  note          String?
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+
+  owner User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+
+  @@index([ownerId, status])
 }

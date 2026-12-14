@@ -137,6 +137,7 @@ export const myBookings = async (req: Request, res: Response): Promise<void> => 
           title: true,
           city: true,
           region: true,
+          owner: { select: { name: true } },
           photos: { orderBy: { order: 'asc' }, take: 1 },
         },
       },

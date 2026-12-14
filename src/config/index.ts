@@ -79,6 +79,7 @@ export const config = {
     appName: optional('AZAMPAY_APP_NAME'),
     clientId: optional('AZAMPAY_CLIENT_ID'),
     clientSecret: optional('AZAMPAY_CLIENT_SECRET'),
+    webhookSecret: optional('AZAMPAY_WEBHOOK_SECRET'),
   },
 
   pesapal: {
